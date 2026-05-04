@@ -16,7 +16,7 @@ jobs:
         working-directory: backend
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6.0.2
 
       - uses: actions/setup-python@v6
         with:
@@ -59,7 +59,7 @@ jobs:
         working-directory: frontend
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6.0.2
 
       - uses: actions/setup-node@v6
         with:
@@ -95,7 +95,7 @@ jobs:
     needs: [backend-quality, frontend-quality]
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6.0.2
 
       - uses: actions/setup-python@v6
         with:
@@ -141,7 +141,7 @@ jobs:
     needs: [backend-quality]
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6.0.2
 
       - uses: actions/setup-python@v6
         with:
@@ -172,7 +172,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6.0.2
         with:
           fetch-depth: 0
 
@@ -189,7 +189,7 @@ jobs:
     needs: [backend-quality, frontend-quality]
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6.0.2
 
       - name: Build image
         run: docker build -t mockdr:ci .
@@ -210,7 +210,7 @@ jobs:
     needs: [docker-build]
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6.0.2
 
       # TODO(2026-03-17): Reuse the image from docker-build job via actions/upload-artifact
       # and actions/download-artifact (or docker save/load with actions/cache) to avoid
@@ -250,7 +250,7 @@ jobs:
     needs: [docker-build]
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6.0.2
 
       - name: Build image
         run: docker build -t mockdr:ci .
