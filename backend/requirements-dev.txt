@@ -8,4 +8,4 @@ pip-audit==2.10.0
 jsonschema==4.23.0
 bandit==1.9.4
 pre-commit==4.2.0
-pip-licenses==5.0.0
+pip-licenses==5.5.5
