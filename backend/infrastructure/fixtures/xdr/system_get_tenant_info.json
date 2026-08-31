@@ -1,0 +1,59 @@
+{
+ "route": "POST /public_api/v1/system/get_tenant_info/",
+ "reply": {
+  "pro_per_endpoint_expiration": "",
+  "purchased_pro_per_endpoint": {
+   "agents": 0
+  },
+  "data_enabled_pro_per_endpoint": 0,
+  "prevent_expiration": 0,
+  "purchased_prevent": 0,
+  "installed_prevent": 0,
+  "pro_tb_expiration": "",
+  "purchased_pro_tb": {
+   "tb": 0
+  },
+  "installed_pro_tb": 0,
+  "compute_unit_expiration": "",
+  "purchased_compute_unit": 0,
+  "compute_unit_is_trial": false,
+  "host_insights_expiration": "",
+  "enabled_host_insights": 0,
+  "purchased_host_insights": 0,
+  "forensics_expiration": "",
+  "purchased_forensics": 0,
+  "attack_surface_management_expiration": "",
+  "data_enabled_pro_cloud": "",
+  "enabled_forensics": "",
+  "identity_threat_expiration": "",
+  "installed_pro_cloud": "",
+  "installed_pro_gb": "",
+  "pro_cloud_expiration": "",
+  "pro_gb_expiration": "",
+  "purchased_attack_surface_management": "",
+  "purchased_pro_cloud": {
+   "agents": ""
+  },
+  "purchased_pro_gb": {
+   "gb": ""
+  },
+  "purchased_threat_intelligence_management": "",
+  "purchased_xsiam_ep_cold": "",
+  "purchased_xsiam_ep_hot": "",
+  "purchased_xsiam_gb_cold": "",
+  "purchased_xsiam_gb_hot": "",
+  "purchased_xsiam_premium": {
+   "agents": "",
+   "gb": "",
+   "users": ""
+  },
+  "purchased_xth": "",
+  "threat_intelligence_management_expiration": "",
+  "xsiam_ep_cold_expiration": "",
+  "xsiam_ep_hot_expiration": "",
+  "xsiam_gb_cold_expiration": "",
+  "xsiam_gb_hot_expiration": "",
+  "xsiam_premium_expiration": "",
+  "xth_expiration": ""
+ }
+}

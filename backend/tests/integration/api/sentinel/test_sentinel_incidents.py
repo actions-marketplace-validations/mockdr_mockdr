@@ -1,4 +1,5 @@
 """Integration tests for Sentinel incident endpoints."""
+import pytest
 from fastapi.testclient import TestClient
 
 SENTINEL_PREFIX = "/sentinel"
@@ -15,7 +16,8 @@ def _get_token(client: TestClient) -> str:
         f"{SENTINEL_PREFIX}/oauth2/v2.0/token",
         data={"client_id": "sentinel-mock-client-id",
               "client_secret": "sentinel-mock-client-secret",
-              "grant_type": "client_credentials"},
+              "grant_type": "client_credentials",
+        "scope": "https://management.azure.com/.default"},
     )
     return resp.json()["access_token"]
 
@@ -201,3 +203,166 @@ class TestIncidentSubResources:
             headers=headers,
         )
         assert resp.status_code == 200
+
+
+class TestWhoCommentedAndWhen:
+    """`IncidentCommentProperties` carries an author and two timestamps.
+
+    The author was the constant `MockDR` whoever called, and
+    `lastModifiedTimeUtc` — a `date-time` the service fills in — was answered
+    as an empty string. Editing a comment then changed its text and left both
+    timestamps as they were, so a client re-reading it saw new words under
+    the old times.
+    """
+
+    def _incident(self, client: TestClient) -> str:
+        listing = client.get(
+            f"{SENTINEL_PREFIX}{_WS}/incidents", headers=_auth(client),
+            params={"api-version": "2024-03-01"},
+        ).json()
+        return str(listing["value"][0]["name"])
+
+    def test_the_caller_is_named_as_the_author(self, client: TestClient) -> None:
+        incident = self._incident(client)
+        created = client.put(
+            f"{SENTINEL_PREFIX}{_WS}/incidents/{incident}/comments/author-check",
+            headers=_auth(client), params={"api-version": "2024-03-01"},
+            json={"properties": {"message": "first look"}},
+        )
+        assert created.status_code == 200
+        author = created.json()["properties"]["author"]
+        # An app-only token has no signed-in user: the application names
+        # itself, and the two user fields stay empty.
+        assert author["name"] == "sentinel-mock-client-id"
+        assert author["objectId"] == "sentinel-mock-client-id"
+        assert author["email"] == ""
+        assert author["userPrincipalName"] == ""
+
+    def test_both_timestamps_are_answered(self, client: TestClient) -> None:
+        incident = self._incident(client)
+        body = client.put(
+            f"{SENTINEL_PREFIX}{_WS}/incidents/{incident}/comments/times-check",
+            headers=_auth(client), params={"api-version": "2024-03-01"},
+            json={"properties": {"message": "when"}},
+        ).json()["properties"]
+        assert body["createdTimeUtc"]
+        assert body["lastModifiedTimeUtc"] == body["createdTimeUtc"]
+
+    def test_editing_moves_the_modification_time_only(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        incident = self._incident(client)
+        path = f"{SENTINEL_PREFIX}{_WS}/incidents/{incident}/comments/edit-check"
+        first = client.put(
+            path, headers=_auth(client), params={"api-version": "2024-03-01"},
+            json={"properties": {"message": "before"}},
+        ).json()["properties"]
+
+        from application.sentinel.commands import comments as comment_cmds
+
+        later = "2099-01-01T00:00:00.000Z"
+        monkeypatch.setattr(comment_cmds, "utc_now", lambda: later)
+        edited = client.put(
+            path, headers=_auth(client), params={"api-version": "2024-03-01"},
+            json={"properties": {"message": "after"}},
+        ).json()["properties"]
+
+        assert edited["message"] == "after"
+        assert edited["createdTimeUtc"] == first["createdTimeUtc"]
+        assert edited["lastModifiedTimeUtc"] == later
+
+
+class TestAConditionalWriteIsConditional:
+    """`If-Match` on an incident and on a comment.
+
+    ARM's common types declare the header — "the If-Match header that makes a
+    request conditional" — and point at the normal entity-tag convention,
+    which is RFC 9110 §13.1.1: a failed condition is `412` and the write does
+    not happen. mockdr answered `200` and wrote anyway, which is the lost
+    update the header exists to prevent: two clients read the same incident,
+    both write, and the second overwrites the first while being told its
+    condition held.
+    """
+
+    BODY = {"properties": {"title": "changed", "severity": "High", "status": "Active"}}
+
+    def _incident(self, client: TestClient) -> dict:
+        listing = client.get(
+            f"{SENTINEL_PREFIX}{_WS}/incidents", headers=_auth(client),
+            params={"api-version": "2024-03-01"},
+        ).json()
+        return dict(listing["value"][0])
+
+    def test_a_stale_tag_is_refused(self, client: TestClient) -> None:
+        incident = self._incident(client)
+        before = incident["properties"]["title"]
+        resp = client.put(
+            f"{SENTINEL_PREFIX}{_WS}/incidents/{incident['name']}",
+            headers={**_auth(client), "If-Match": '"stale"'},
+            params={"api-version": "2024-03-01"}, json=self.BODY,
+        )
+        assert resp.status_code == 412
+        assert resp.json()["error"]["code"] == "PreconditionFailed"
+
+        # And the write did not happen.
+        after = client.get(
+            f"{SENTINEL_PREFIX}{_WS}/incidents/{incident['name']}",
+            headers=_auth(client), params={"api-version": "2024-03-01"},
+        ).json()
+        assert after["properties"]["title"] == before
+
+    def test_the_current_tag_writes_and_then_goes_stale(
+        self, client: TestClient,
+    ) -> None:
+        incident = self._incident(client)
+        path = f"{SENTINEL_PREFIX}{_WS}/incidents/{incident['name']}"
+        first = client.put(
+            path, headers={**_auth(client), "If-Match": incident["etag"]},
+            params={"api-version": "2024-03-01"}, json=self.BODY,
+        )
+        assert first.status_code == 200
+        assert first.json()["etag"] != incident["etag"]
+
+        # The second client still holds the tag it read before the first wrote.
+        second = client.put(
+            path, headers={**_auth(client), "If-Match": incident["etag"]},
+            params={"api-version": "2024-03-01"}, json=self.BODY,
+        )
+        assert second.status_code == 412
+
+    def test_a_wildcard_holds_for_a_resource_that_exists(
+        self, client: TestClient,
+    ) -> None:
+        incident = self._incident(client)
+        resp = client.put(
+            f"{SENTINEL_PREFIX}{_WS}/incidents/{incident['name']}",
+            headers={**_auth(client), "If-Match": "*"},
+            params={"api-version": "2024-03-01"}, json=self.BODY,
+        )
+        assert resp.status_code == 200
+
+    def test_an_unconditional_write_is_untouched(self, client: TestClient) -> None:
+        incident = self._incident(client)
+        resp = client.put(
+            f"{SENTINEL_PREFIX}{_WS}/incidents/{incident['name']}",
+            headers=_auth(client), params={"api-version": "2024-03-01"}, json=self.BODY,
+        )
+        assert resp.status_code == 200
+
+    def test_a_comment_is_conditional_too(self, client: TestClient) -> None:
+        incident = self._incident(client)
+        path = f"{SENTINEL_PREFIX}{_WS}/incidents/{incident['name']}/comments/conditional"
+        created = client.put(
+            path, headers=_auth(client), params={"api-version": "2024-03-01"},
+            json={"properties": {"message": "one"}},
+        ).json()
+        assert client.put(
+            path, headers={**_auth(client), "If-Match": '"nope"'},
+            params={"api-version": "2024-03-01"},
+            json={"properties": {"message": "two"}},
+        ).status_code == 412
+        assert client.put(
+            path, headers={**_auth(client), "If-Match": created["etag"]},
+            params={"api-version": "2024-03-01"},
+            json={"properties": {"message": "two"}},
+        ).status_code == 200

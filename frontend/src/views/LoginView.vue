@@ -8,12 +8,19 @@ const router = useRouter()
 const auth = useAuthStore()
 const selectedToken = ref(PRESET_TOKENS[0].token)
 const loading = ref(false)
+const error = ref('')
 
 async function login(): Promise<void> {
   loading.value = true
+  error.value = ''
   try {
     await auth.login(selectedToken.value)
     router.push('/dashboard')
+  } catch (e) {
+    const status = (e as { response?: { status?: number } })?.response?.status
+    error.value = status
+      ? `The backend rejected this token (${status}).`
+      : 'The backend is not reachable. Start it and try again.'
   } finally {
     loading.value = false
   }
@@ -29,8 +36,8 @@ async function login(): Promise<void> {
           <Shield class="w-6 h-6 text-white" />
         </div>
         <div>
-          <div class="text-s1-text text-xl font-bold">Mock S1</div>
-          <div class="text-s1-muted text-sm">Hypervisor Platform</div>
+          <div class="text-s1-text text-xl font-bold">mockdr</div>
+          <div class="text-s1-muted text-sm">Multi-EDR Mock Server</div>
         </div>
       </div>
 
@@ -59,6 +66,8 @@ async function login(): Promise<void> {
           </button>
         </div>
 
+        <p v-if="error" role="alert" class="text-sm text-s1-danger mb-3">{{ error }}</p>
+
         <button
           @click="login"
           :disabled="loading"
@@ -70,7 +79,7 @@ async function login(): Promise<void> {
       </div>
 
       <p class="text-center text-xs text-s1-muted mt-4">
-        Mock S1 · Development Environment
+        mockdr · Development Environment
       </p>
     </div>
   </div>

@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { reportFailure } from './report'
 import type {
   ArmResource,
   ArmList,
@@ -12,13 +13,17 @@ import type {
 const SENTINEL_CLIENT_ID = 'sentinel-mock-client-id'
 const SENTINEL_CLIENT_SECRET = 'sentinel-mock-client-secret'
 
+// ARM rejects any management-plane request without this, so every caller below
+// has to send it — including the ones that bypass `sentinelClient`.
+const API_VERSION = '2024-03-01'
+
 let accessToken = ''
 
 const sentinelClient = axios.create({
   baseURL: '/sentinel',
   timeout: 15000,
   headers: { 'Content-Type': 'application/json' },
-  params: { 'api-version': '2024-03-01' },
+  params: { 'api-version': API_VERSION },
 })
 
 // Request interceptor: add Bearer token, auto-fetch if missing
@@ -28,6 +33,9 @@ sentinelClient.interceptors.request.use(async (config) => {
       client_id: SENTINEL_CLIENT_ID,
       client_secret: SENTINEL_CLIENT_SECRET,
       grant_type: 'client_credentials',
+      // Required by Entra; without it the token call is refused and every
+      // Sentinel page answers with its empty state. See `graph.ts`.
+      scope: 'https://management.azure.com/.default',
     }))
     accessToken = tokenRes.data.access_token
   }
@@ -40,6 +48,7 @@ sentinelClient.interceptors.response.use(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (r): any => r.data,
   (err) => {
+    void reportFailure(err, 'Sentinel')
     if (err.response?.status === 401) accessToken = ''
     return Promise.reject(err)
   },
@@ -81,5 +90,9 @@ export const sentinelAlertRuleApi = {
 
 export const sentinelOperationsApi = {
   info: (): Promise<unknown> =>
-    axios.get('/sentinel/providers/Microsoft.SecurityInsights/operations').then(r => r.data),
+    axios
+      .get('/sentinel/providers/Microsoft.SecurityInsights/operations', {
+        params: { 'api-version': API_VERSION },
+      })
+      .then(r => r.data),
 }

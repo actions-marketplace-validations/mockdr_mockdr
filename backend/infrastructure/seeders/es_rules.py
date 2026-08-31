@@ -6,7 +6,7 @@ import random
 from faker import Faker
 
 from domain.es_rule import EsRule
-from infrastructure.seeders._shared import rand_ago
+from infrastructure.seeders._shared import ago, rand_after, rand_ago
 from infrastructure.seeders.es_shared import (
     ES_EQL_QUERIES,
     ES_KQL_QUERIES,
@@ -62,7 +62,6 @@ def seed_es_rules(fake: Faker) -> list[str]:
     """
     rule_ids: list[str] = []
     created_by = "elastic"
-    now_ts = rand_ago(0)
 
     for i, name in enumerate(ES_RULE_NAMES):
         rule_id_str = es_uuid()
@@ -90,7 +89,10 @@ def seed_es_rules(fake: Faker) -> list[str]:
         tags = random.sample(_TAG_POOL, random.randint(2, 5))
         threat = _build_threat_mapping()
         enabled = random.random() < 0.80
-        created_at = rand_ago(random.randint(30, 180))
+        # `rand_ago(n)` draws *between 0 and n* days back, so passing a
+        # random 30-180 could still land today — and the rule then reported
+        # having been updated eleven hours before it was created.
+        created_at = ago(days=random.randint(30, 180), hours=random.randint(0, 23))
 
         es_rule_repo.save(EsRule(
             id=doc_id,
@@ -117,9 +119,35 @@ def seed_es_rules(fake: Faker) -> list[str]:
             exceptions_list=[],
             created_at=created_at,
             created_by=created_by,
-            updated_at=now_ts,
+            # Derived from `created_at`, so the ordering holds by
+            # construction rather than by how the draws happened to fall.
+            updated_at=rand_after(created_at),
             updated_by=created_by,
             immutable=False,
+            last_execution=_last_execution(enabled),
         ))
 
     return rule_ids
+
+
+def _last_execution(enabled: bool) -> dict | None:
+    """What this rule's last run reported, for a rule that has ever run.
+
+    A disabled rule in a fresh install has none, and Kibana leaves
+    `execution_summary` out for it entirely. An enabled one has run within
+    its interval, so a client reading rule health sees a rule that is alive
+    rather than one that has never started.
+    """
+    if not enabled:
+        return None
+    return {
+        "date": rand_ago(0),
+        "status": "succeeded",
+        "status_order": 0,
+        "message": "succeeded",
+        "metrics": {
+            "total_search_duration_ms": random.randint(20, 400),
+            "total_indexing_duration_ms": random.randint(5, 120),
+            "execution_gap_duration_s": 0,
+        },
+    }

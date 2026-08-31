@@ -7,6 +7,7 @@ from api.sentinel_auth import require_sentinel_auth
 from application.sentinel.commands import watchlists as watchlist_cmds
 from application.sentinel.queries import watchlists as watchlist_queries
 from utils.sentinel.response import build_arm_error, build_arm_resource
+from utils.vendor_errors import build_vendor_error
 
 router = APIRouter(tags=["Sentinel Watchlists"])
 
@@ -46,7 +47,7 @@ def get_watchlist(
     if not result:
         raise HTTPException(
             status_code=404,
-            detail=build_arm_error("NotFound", f"Watchlist '{alias}' not found"),
+            detail=build_arm_error("ResourceNotFound", f"Watchlist '{alias}' not found"),
         )
     return result
 
@@ -63,6 +64,12 @@ async def create_or_update_watchlist(
 ) -> dict:
     """Create or update a watchlist."""
     body = await request.json()
+    if not isinstance(body, dict):
+        # A JSON null or array reached `.get` on the wrong type and 500ed.
+        raise HTTPException(
+            status_code=400,
+            detail=build_vendor_error("sentinel", 400, "Request body must be a JSON object"),
+        )
     properties = body.get("properties", {})
     watchlist_cmds.create_or_update_watchlist(alias, properties)
     return watchlist_queries.get_watchlist(alias) or {}
@@ -81,7 +88,7 @@ def delete_watchlist(
     if not watchlist_cmds.delete_watchlist(alias):
         raise HTTPException(
             status_code=404,
-            detail=build_arm_error("NotFound", f"Watchlist '{alias}' not found"),
+            detail=build_arm_error("ResourceNotFound", f"Watchlist '{alias}' not found"),
         )
     return {}
 
@@ -103,7 +110,7 @@ def list_watchlist_items(
     if not result:
         raise HTTPException(
             status_code=404,
-            detail=build_arm_error("NotFound", f"Watchlist '{alias}' not found"),
+            detail=build_arm_error("ResourceNotFound", f"Watchlist '{alias}' not found"),
         )
     return result
 
@@ -123,7 +130,7 @@ def get_watchlist_item(
     if not result:
         raise HTTPException(
             status_code=404,
-            detail=build_arm_error("NotFound", f"Watchlist item '{item_id}' not found"),
+            detail=build_arm_error("ResourceNotFound", f"Watchlist item '{item_id}' not found"),
         )
     return result
 
@@ -141,12 +148,18 @@ async def create_or_update_watchlist_item(
 ) -> dict:
     """Create or update a watchlist item."""
     body = await request.json()
+    if not isinstance(body, dict):
+        # A JSON null or array reached `.get` on the wrong type and 500ed.
+        raise HTTPException(
+            status_code=400,
+            detail=build_vendor_error("sentinel", 400, "Request body must be a JSON object"),
+        )
     properties = body.get("properties", {})
     result = watchlist_cmds.create_or_update_watchlist_item(alias, item_id, properties)
     if not result:
         raise HTTPException(
             status_code=404,
-            detail=build_arm_error("NotFound", f"Watchlist '{alias}' not found"),
+            detail=build_arm_error("ResourceNotFound", f"Watchlist '{alias}' not found"),
         )
     return build_arm_resource("watchlistItems", item_id, {"itemsKeyValue": result})
 
@@ -165,6 +178,6 @@ def delete_watchlist_item(
     if not watchlist_cmds.delete_watchlist_item(alias, item_id):
         raise HTTPException(
             status_code=404,
-            detail=build_arm_error("NotFound", f"Watchlist item '{item_id}' not found"),
+            detail=build_arm_error("ResourceNotFound", f"Watchlist item '{item_id}' not found"),
         )
     return {}

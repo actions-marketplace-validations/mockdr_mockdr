@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import asdict
 
 from domain.es_action_response import EsActionResponse
 from repository.es_action_response_repo import es_action_response_repo
 from repository.es_endpoint_repo import es_endpoint_repo
-from utils.dt import utc_now
+from utils.dt import seconds_since, utc_now
+from utils.serde import record_dict
 
 
 def _create_action(
@@ -40,7 +40,7 @@ def _create_action(
     if comment:
         action_resp.parameters["comment"] = comment
     es_action_response_repo.save(action_resp)
-    return asdict(action_resp)
+    return record_dict(action_resp)
 
 
 def isolate_endpoint(agent_id: str, comment: str = "") -> dict | None:
@@ -99,20 +99,58 @@ def kill_process(agent_id: str, params: dict) -> dict | None:
     return _create_action(agent_id, "kill-process", parameters=params)
 
 
-def scan_endpoint(agent_id: str, comment: str = "") -> dict | None:
-    """Trigger a scan on the endpoint.
+def run_action(
+    agent_id: str, command: str, comment: str = "", params: dict | None = None,
+) -> dict | None:
+    """Run one of the response actions that only records what it was asked.
+
+    `suspend-process`, `running-processes`, `get-file` and `execute` are
+    routed by 8.15 and were not served here at all, so a playbook that ran
+    any of them met a 404 from a product that has the route. The command
+    names are Kibana's own, hyphenated — the vocabulary its `commands`
+    filter validates against (measured).
 
     Args:
         agent_id: ID of the target endpoint.
+        command:  The command name, as Kibana spells it.
         comment:  Operator comment.
+        params:   The action's own parameters.
 
     Returns:
         Action response dict, or None if endpoint not found.
     """
-    ep = es_endpoint_repo.get(agent_id)
-    if not ep:
+    if not es_endpoint_repo.get(agent_id):
         return None
-    return _create_action(agent_id, "scan", comment)
+    return _create_action(agent_id, command, comment, params)
+
+
+#: How long the endpoint takes to answer, so a client that polls twice sees
+#: the action move rather than finding it already done.
+_SETTLE_SECONDS = 1.0
+
+#: What a pending action settles into. `failed | pending | successful` is the
+#: vocabulary Kibana validates `statuses` against — measured on 8.15, which
+#: refuses anything else and lets these three through.
+_SETTLED_STATUS = "successful"
+
+
+def _settled(action: EsActionResponse) -> EsActionResponse:
+    """Complete an action once the endpoint has had time to answer.
+
+    Nothing ever left `pending`, so a playbook that isolated an endpoint and
+    waited for the action to finish waited for ever — and
+    `/api/endpoint/action_status`, which counts what is pending per agent,
+    only ever counted upwards.
+    """
+    if action.status != "pending":
+        return action
+    waited = seconds_since(action.started_at)
+    if waited is None or waited <= _SETTLE_SECONDS:
+        return action
+    action.status = _SETTLED_STATUS
+    action.completed_at = utc_now()
+    es_action_response_repo.save(action)
+    return action
 
 
 def list_actions(agent_id: str | None = None) -> list[dict]:
@@ -128,7 +166,7 @@ def list_actions(agent_id: str | None = None) -> list[dict]:
         actions = es_action_response_repo.get_by_agent_id(agent_id)
     else:
         actions = es_action_response_repo.list_all()
-    return [asdict(a) for a in actions]
+    return [record_dict(_settled(a)) for a in actions]
 
 
 def get_action(action_id: str) -> dict | None:
@@ -143,4 +181,4 @@ def get_action(action_id: str) -> dict | None:
     action = es_action_response_repo.get(action_id)
     if not action:
         return None
-    return asdict(action)
+    return record_dict(_settled(action))

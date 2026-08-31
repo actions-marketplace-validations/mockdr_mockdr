@@ -32,8 +32,16 @@ jobs:
       - name: Type-check (mypy)
         run: mypy --strict --allow-any-generics . --ignore-missing-imports --exclude tests/
 
-      - name: Test + coverage (55% gate)
-        run: pytest --cov --cov-fail-under=55
+      # Coverage through `sys.monitoring` rather than `settrace`, which
+      # 3.12 added and coverage.py uses when asked. Measured over the whole
+      # suite on this project: 197s with the default tracer against 139s
+      # with this, for byte-identical numbers — 27 956 statements, 2 284
+      # missed, 92 % either way. This job is 29 of CI's 31 minutes and every
+      # other job finishes inside three, so it is the wall clock.
+      - name: Test + coverage (85% gate)
+        env:
+          COVERAGE_CORE: sysmon
+        run: pytest --cov --cov-fail-under=85
 
       - name: Critical-path tests (must all pass)
         run: pytest -m critical --no-cov
@@ -43,6 +51,11 @@ jobs:
 
       - name: SAST (bandit)
         run: bandit -r . -x ./tests,./.venv -ll
+
+      # The reducers and probes are the fidelity tooling; they were the only
+      # Python in the repository nothing linted.
+      - name: Lint the scripts (ruff)
+        run: ruff check ../scripts
 
       - name: License compliance (pip-licenses)
         # Exclude own package — BSL 1.1, not in deny-list scope
@@ -135,6 +148,128 @@ jobs:
           retention-days: 30
 
   # ── Field Drift ─────────────────────────────────────────────────────────────
+  hostile-inputs:
+    name: Hostile inputs — parser fuzzing and hostile-body probing
+    runs-on: ubuntu-latest
+    needs: [backend-quality]
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+
+      # Both found their bugs after a release until 2.0.5 made them a release
+      # step; as a job they find them before the merge.
+      - name: Fuzz the hand-written parsers
+        run: python scripts/fuzz_parsers.py
+
+      - name: Hostile bodies and parameters on every route
+        run: python scripts/hostile_probe.py
+
+  # ── Audits ──────────────────────────────────────────────────────────────────
+  audits:
+    name: Audits — the ones that need nothing but the mock
+    runs-on: ubuntu-latest
+    needs: [backend-quality]
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+
+      # These have been release tools run by hand, and "by hand" is how a
+      # regression reaches main. The ones needing a real product stay in the
+      # conformance workflow; every one of these reads the mock alone and
+      # fails on what it finds.
+      - name: Every route is watched by something
+        run: python scripts/audit_coverage.py
+
+      - name: Nothing unreachable, shadowed or dangling
+        run: |
+          python scripts/shadowed_routes.py
+          python scripts/unreachable_code.py
+          python scripts/dangling_references.py
+
+      - name: Every declared parameter is read, and has an effect
+        run: |
+          python scripts/unread_params.py
+          python scripts/param_effect.py
+          python scripts/filter_effect.py
+          python scripts/filter_spellings.py
+
+      - name: Answers agree with themselves
+        run: |
+          python scripts/consistency_audit.py
+          python scripts/type_stability_audit.py
+          python scripts/paging_audit.py
+          python scripts/roundtrip_audit.py
+
+      # data/ is gitignored, so without this the spec is absent and every
+      # check that reads it quietly checks less — the same reason the
+      # field-drift job fetches it. It sits here rather than further down
+      # because `method_drift.py` below reads it too: without it that check
+      # compared 151 documented operations instead of 247, printed a note
+      # among a hundred other lines, and exited 0.
+      - name: Fetch SentinelOne API spec
+        run: ./scripts/fetch_swagger.sh
+
+      - name: Refusals a client can parse, and rights it must have
+        run: |
+          python scripts/error_envelope_audit.py
+          python scripts/authz_audit.py
+          python scripts/method_drift.py
+          python scripts/body_audit.py
+          python scripts/http_contract_audit.py
+
+      - name: Enum values the vendor declares
+        run: python scripts/enum_drift.py
+
+      # `body_audit.py` above asks whether a write route reads its body at
+      # all. This asks whether the members it accepts are applied, which is a
+      # different question: `PUT /tenant/policy` refused an empty body and an
+      # undeclared member, and then ignored 43 of the 51 members the swagger
+      # documents. It needs the spec fetched above for the body schemas.
+      - name: Members a write route accepts take effect
+        run: python scripts/write_effect.py
+
+      # The frontend's Graph tests mount their views over answers captured
+      # from this mock rather than hand-written ones, because a hand-written
+      # fixture is a guess and one of them guessed wrong — a view read a
+      # property off a null the product really answers, rendered nothing, and
+      # 2 103 unit tests passed over the blank page. Captured is not current,
+      # so the capture is re-asked here.
+      - name: The frontend's captured fixtures still match the mock
+        run: python scripts/frontend_fixture_drift.py
+
+      # All six mounts it supports: five read specifications vendored under
+      # data/vendor-specs, and SentinelOne reads the one fetched above — so
+      # this needs nothing but the mock, which is the premise of this job.
+      # It found a Sentinel response built to the wrong shape at every level:
+      # `{"properties": ...}` where the swagger says
+      # `{"value": [{"properties": ...}]}`, and `patternType`/`value` where
+      # it says `metricName`/`metricValue`.  It had never seen that route,
+      # because it exercises GETs and the route was served on POST alone.
+      - name: Responses carry what the specification declares
+        run: |
+          python scripts/schema_drift.py crowdstrike
+          python scripts/schema_drift.py mde
+          python scripts/schema_drift.py xdr
+          python scripts/schema_drift.py sentinel
+          python scripts/schema_drift.py graph
+          python scripts/schema_drift.py sentinelone
+
   field-drift:
     name: Field drift — swagger spec vs mock responses
     runs-on: ubuntu-latest
@@ -153,7 +288,7 @@ jobs:
 
       - name: Start backend server
         run: |
-          cd backend && python -m uvicorn main:app --host 0.0.0.0 --port 8001 &
+          cd backend && python -m uvicorn main:app --host 0.0.0.0 --port 8001 --no-server-header &
           # Wait for server to be ready
           for i in $(seq 1 30); do
             if curl -s http://localhost:8001/web/api/v2.1/system/status > /dev/null 2>&1; then
@@ -163,8 +298,16 @@ jobs:
             sleep 1
           done
 
+      # data/ is gitignored, so without this the spec is absent and the check
+      # skipped — reporting success while comparing nothing.
+      - name: Fetch SentinelOne API spec
+        run: ./scripts/fetch_swagger.sh
+
       - name: Run field-drift check
-        run: python scripts/field_drift.py --base-url http://localhost:8001/web/api/v2.1
+        run: |
+          python scripts/field_drift.py \
+            --base-url http://localhost:8001/web/api/v2.1 \
+            --require-spec
 
   # ── Secret Scanning ─────────────────────────────────────────────────────────
   secret-scanning:
@@ -199,8 +342,10 @@ jobs:
           docker run -d --name mockdr-ci -p 5001:5001 mockdr:ci
           curl --fail --retry 20 --retry-delay 3 --retry-all-errors \
             http://localhost:5001/web/api/v2.1/system/status
-          curl --fail http://localhost:5001/splunk/services/server/info?output_mode=json
-          curl --fail http://localhost:5001/sentinel/providers/Microsoft.SecurityInsights/operations
+          # server/info requires auth, as on splunkd; the mount check must
+          # authenticate, or it reports the mock broken for being right.
+          curl --fail -u admin:mockdr-admin 'http://localhost:5001/splunk/services/server/info?output_mode=json'
+          curl --fail "http://localhost:5001/sentinel/providers/Microsoft.SecurityInsights/operations?api-version=2024-03-01"
           docker stop mockdr-ci
 
   # ── Container Scanning ─────────────────────────────────────────────────────

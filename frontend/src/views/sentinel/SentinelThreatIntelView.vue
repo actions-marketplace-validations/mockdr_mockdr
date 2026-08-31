@@ -63,12 +63,12 @@ onUnmounted(() => clearInterval(timer))
       <table class="w-full">
         <thead class="border-b border-s1-border">
           <tr>
-            <th class="table-header text-left">Display Name</th>
-            <th class="table-header text-left">Pattern Type</th>
-            <th class="table-header text-left">Source</th>
-            <th class="table-header text-left">Confidence</th>
-            <th class="table-header text-left">Labels</th>
-            <th class="table-header text-left">Valid From</th>
+            <th scope="col" class="table-header text-left">Display Name</th>
+            <th scope="col" class="table-header text-left">Pattern Type</th>
+            <th scope="col" class="table-header text-left">Source</th>
+            <th scope="col" class="table-header text-left">Confidence</th>
+            <th scope="col" class="table-header text-left">Labels</th>
+            <th scope="col" class="table-header text-left">Valid From</th>
           </tr>
         </thead>
         <tbody>
@@ -108,7 +108,7 @@ onUnmounted(() => clearInterval(timer))
               <td class="table-cell">
                 <div class="flex flex-wrap gap-1">
                   <span v-for="label in (ind.properties.labels ?? []).slice(0, 3)" :key="label"
-                    class="text-xs px-1.5 py-0.5 rounded bg-s1-hover text-s1-subtle">
+                    class="text-xs px-1.5 py-0.5 rounded-sm bg-s1-hover text-s1-subtle">
                     {{ label }}
                   </span>
                   <span v-if="(ind.properties.labels ?? []).length > 3"

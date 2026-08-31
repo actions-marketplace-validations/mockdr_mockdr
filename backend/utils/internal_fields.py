@@ -10,7 +10,14 @@ by the application layer (queries and commands) via ``utils.strip.strip_fields``
 AGENT_INTERNAL_FIELDS: frozenset[str] = frozenset({
     "passphrase", "localIp", "isInfected", "installedAt",
     "agentLicenseType", "cpuUsage", "memoryUsage",
+    "decommissionedAt",  # a filter field; AgentViewSchema does not declare it
 })
+
+#: Falcon's device model has no `hidden` property: whether a host has been
+#: hidden is mockdr's bookkeeping, and it is visible in the answer only as
+#: the host's absence from the listings and its presence in
+#: `/devices/combined/devices-hidden/v1`.
+CS_HOST_INTERNAL_FIELDS: frozenset[str] = frozenset({"hidden"})
 
 DEVICE_CONTROL_INTERNAL_FIELDS: frozenset[str] = frozenset({"siteId"})
 

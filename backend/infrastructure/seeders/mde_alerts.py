@@ -6,17 +6,18 @@ import random
 from faker import Faker
 
 from domain.mde_alert import MdeAlert
-from infrastructure.seeders._shared import rand_ago
+from infrastructure.safe_net import doc_ipv4
+from infrastructure.seeders._shared import rand_after, rand_ago
 from infrastructure.seeders.mde_shared import (
     MDE_ALERT_CATEGORIES,
     MDE_ALERT_TITLES,
     MDE_DETECTION_SOURCES,
-    MDE_INVESTIGATION_STATES,
     MDE_SEVERITY_LEVELS,
     MDE_THREAT_NAMES,
     mde_guid,
 )
 from repository.mde_alert_repo import mde_alert_repo
+from repository.mde_machine_repo import mde_machine_repo
 
 _STATUS_CHOICES: list[str] = (
     ["New"] * 5
@@ -81,8 +82,10 @@ def seed_mde_alerts(fake: Faker, machine_ids: list[str]) -> list[str]:
         # Timestamps
         creation_time = rand_ago(30)
         first_event = creation_time
-        last_event = rand_ago(15)
-        last_update = rand_ago(5)
+        # Derived from creation so the event window and the update cannot
+        # precede the alert that owns them.
+        last_event = rand_after(creation_time)
+        last_update = rand_after(creation_time)
         resolved_time = rand_ago(2) if status == "Resolved" else ""
 
         # Evidence items: 1-3
@@ -102,7 +105,7 @@ def seed_mde_alerts(fake: Faker, machine_ids: list[str]) -> list[str]:
                     "svchost.exe", "python.exe",
                 ])
             elif entity_type == "Ip":
-                item["ipAddress"] = fake.ipv4_public()
+                item["ipAddress"] = doc_ipv4()
             elif entity_type == "User":
                 item["accountName"] = fake.user_name()
                 item["domainName"] = "ACMECORP"
@@ -132,6 +135,7 @@ def seed_mde_alerts(fake: Faker, machine_ids: list[str]) -> list[str]:
                 "Malware", "NotMalware", "Phishing", "Other",
             ])
 
+        machine = mde_machine_repo.get(machine_id)
         mde_alert_repo.save(MdeAlert(
             alertId=alert_id,
             title=title,
@@ -142,9 +146,21 @@ def seed_mde_alerts(fake: Faker, machine_ids: list[str]) -> list[str]:
             determination=determination,
             assignedTo=assigned_to,
             machineId=machine_id,
-            incidentId=random.randint(1, 100),
-            investigationId=random.randint(1, 50),
-            investigationState=random.choice(MDE_INVESTIGATION_STATES),
+            # Copied from the machine the alert names, so the two agree. The
+            # incident and investigation ids below were fixed for the same
+            # reason: a record must not name something the install cannot
+            # show, and an empty name is a name nothing matches.
+            computerDnsName=getattr(machine, "computerDnsName", ""),
+            rbacGroupName=getattr(machine, "rbacGroupName", ""),
+            # Both are set once the records they name exist: the incident
+            # this alert belongs to, and the investigation it triggered.
+            # They used to be `random.randint`, so an alert named an
+            # investigation the install did not have and a client following
+            # `/api/investigations/{id}` got a 404 from an id the alert
+            # itself had just supplied.
+            incidentId=0,
+            investigationId=0,
+            investigationState="",
             category=category,
             detectionSource=random.choice(MDE_DETECTION_SOURCES),
             threatName=threat_name,

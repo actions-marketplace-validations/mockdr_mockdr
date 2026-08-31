@@ -95,9 +95,18 @@ async function fetchAll(): Promise<void> {
     await ensureMdeAuth()
 
     const [machinesRes, alertsRes, indicatorsRes] = await Promise.all([
-      mdeMachinesApi.list({ $top: 50 }),
-      mdeAlertsApi.list({ $top: 50 }),
-      mdeIndicatorsApi.list({ $top: 0 }),
+      // The cards below say "Total Machines" and "Alerts", and the two
+      // doughnuts are drawn from the same rows — so a page of 50 made both
+      // the totals and the charts describe part of the estate as if it were
+      // all of it: 50 of 60 machines. `$top: 1000` is this API's own ceiling.
+      //
+      // The indicators call asked for `$top: 0` and then counted the rows it
+      // got back, which is zero by construction. It was also refused
+      // outright — this API takes `$top` from 1 — so the card read 0 over a
+      // store holding 20.
+      mdeMachinesApi.list({ $top: 1000 }),
+      mdeAlertsApi.list({ $top: 1000 }),
+      mdeIndicatorsApi.list({ $top: 1000 }),
     ])
 
     machines.value = machinesRes.value ?? []
@@ -164,7 +173,7 @@ onUnmounted(() => clearInterval(timer))
       <div class="card p-5">
         <h3 class="text-sm font-semibold text-s1-text mb-4">OS Platform Distribution</h3>
         <div class="h-40">
-          <Doughnut v-if="!loading && machines.length" :data="platformChartData" :options="chartOptions" />
+          <Doughnut v-if="!loading && machines.length" :data="platformChartData" :options="chartOptions" aria-label="OS Platform Distribution" />
           <div v-else-if="!loading" class="flex items-center justify-center h-full text-s1-muted text-sm">No data</div>
           <LoadingSkeleton v-else :rows="3" />
         </div>
@@ -173,7 +182,7 @@ onUnmounted(() => clearInterval(timer))
       <div class="card p-5">
         <h3 class="text-sm font-semibold text-s1-text mb-4">Alert Severity</h3>
         <div class="h-40">
-          <Doughnut v-if="!loading && alerts.length" :data="severityChartData" :options="chartOptions" />
+          <Doughnut v-if="!loading && alerts.length" :data="severityChartData" :options="chartOptions" aria-label="Alert Severity" />
           <div v-else-if="!loading" class="flex items-center justify-center h-full text-s1-muted text-sm">No data</div>
           <LoadingSkeleton v-else :rows="3" />
         </div>
@@ -182,7 +191,7 @@ onUnmounted(() => clearInterval(timer))
       <div class="card p-5">
         <h3 class="text-sm font-semibold text-s1-text mb-4">Machine Risk Score</h3>
         <div class="h-40">
-          <Doughnut v-if="!loading && machines.length" :data="riskChartData" :options="chartOptions" />
+          <Doughnut v-if="!loading && machines.length" :data="riskChartData" :options="chartOptions" aria-label="Machine Risk Score" />
           <div v-else-if="!loading" class="flex items-center justify-center h-full text-s1-muted text-sm">No data</div>
           <LoadingSkeleton v-else :rows="3" />
         </div>

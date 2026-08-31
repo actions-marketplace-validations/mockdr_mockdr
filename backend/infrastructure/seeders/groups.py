@@ -1,6 +1,5 @@
 """Groups seeder — seeds a sample of groups per site and their default policies."""
 import random
-import uuid
 
 from faker import Faker
 
@@ -9,7 +8,7 @@ from infrastructure.seeders._shared import ago, make_policy, rand_ago
 from repository.group_repo import group_repo
 from repository.policy_repo import policy_repo
 from repository.site_repo import site_repo
-from utils.id_gen import new_id
+from utils.id_gen import new_id, new_uuid
 
 _GROUP_NAMES: list[str] = [
     "Default group", "Servers", "Workstations", "Contractors", "Executives",
@@ -39,7 +38,7 @@ def seed_groups(
         site = site_repo.get(sid)
         assert site is not None
         gids: list[str] = []
-        for gname in random.sample(_GROUP_NAMES, 3):
+        for rank_counter, gname in enumerate(random.sample(_GROUP_NAMES, 3), start=1):
             gid = new_id()
             gids.append(gid)
             group_repo.save(Group(
@@ -50,13 +49,15 @@ def seed_groups(
                 createdAt=ago(days=290),
                 updatedAt=rand_ago(30),
                 totalAgents=0,
-                rank=None,
+                # Groups are ordered in the console, and this was None on
+                # every one of them.
+                rank=rank_counter,
                 isDefault=(gname == "Default group"),
                 inherits=True,
                 description=fake.sentence(nb_words=6),
                 filterId=None,
                 filterName=None,
-                registrationToken=str(uuid.uuid4()),
+                registrationToken=str(new_uuid()),
                 creator=None,
                 creatorId=None,
                 # internal

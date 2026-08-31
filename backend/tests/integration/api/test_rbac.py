@@ -45,7 +45,7 @@ class TestViewerReadOnly:
         assert resp.status_code == 403
 
     def test_viewer_cannot_create_webhook(self, client: TestClient) -> None:
-        resp = client.post("/web/api/v2.1/webhooks", headers=_VIEWER,
+        resp = client.post("/web/api/v2.1/_dev/webhooks", headers=_VIEWER,
                            json={"url": "http://localhost", "event_types": []})
         assert resp.status_code == 403
 
@@ -113,7 +113,7 @@ class TestSOCAnalystPermissions:
         assert resp.status_code == 403
 
     def test_soc_cannot_create_webhook(self, client: TestClient) -> None:
-        resp = client.post("/web/api/v2.1/webhooks", headers=_SOC,
+        resp = client.post("/web/api/v2.1/_dev/webhooks", headers=_SOC,
                            json={"url": "http://localhost", "event_types": []})
         assert resp.status_code == 403
 
@@ -152,6 +152,6 @@ class TestForbiddenResponseFormat:
         assert resp.status_code == 403
         body = resp.json()
         assert "errors" in body
-        assert body["data"] is None
+        assert "data" not in body, "S1 error bodies carry `errors` alone"
         assert body["errors"][0]["code"] == 4030010
-        assert body["errors"][0]["title"] == "Forbidden"
+        assert body["errors"][0]["title"] == "Insufficient permissions"

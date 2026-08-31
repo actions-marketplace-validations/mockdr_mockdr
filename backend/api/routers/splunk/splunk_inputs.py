@@ -5,7 +5,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from api.splunk_auth import require_splunk_auth
+from api.splunk_auth import require_splunk_admin, require_splunk_auth
 from domain.splunk.hec_token import HecToken
 from repository.splunk.hec_token_repo import hec_token_repo
 from utils.splunk.response import build_splunk_entry, build_splunk_envelope
@@ -13,9 +13,8 @@ from utils.splunk.response import build_splunk_entry, build_splunk_envelope
 router = APIRouter(tags=["Splunk Inputs"])
 
 
-@router.get("/servicesNS/{owner}/splunk_httpinput/data/inputs/http")
+@router.get("/services/data/inputs/http")
 def list_hec_tokens(
-    owner: str,
     output_mode: str = "json",
     current_user: dict = Depends(require_splunk_auth),
 ) -> dict:
@@ -33,16 +32,20 @@ def list_hec_tokens(
             "disabled": t.disabled,
             "useACK": t.use_ack,
         }
-        entries.append(build_splunk_entry(t.name, content))
+        # A HEC token is a knowledge object that *can* be deleted, unlike a
+        # macro or a saved search.
+        entries.append(build_splunk_entry(
+            t.name, content, collection="data/inputs/http",
+            acl_extra={"removable": True},
+        ))
     return build_splunk_envelope(entries)
 
 
-@router.post("/servicesNS/{owner}/splunk_httpinput/data/inputs/http")
+@router.post("/services/data/inputs/http")
 async def create_hec_token(
-    owner: str,
     request: Request,
     output_mode: str = "json",
-    current_user: dict = Depends(require_splunk_auth),
+    current_user: dict = Depends(require_splunk_admin),
 ) -> dict:
     """Create a new HEC token."""
     content_type = request.headers.get("content-type", "")
@@ -51,14 +54,18 @@ async def create_hec_token(
         body: dict = {k: str(v) for k, v in form.items()}
     else:
         try:
-            body = await request.json()
+            parsed = await request.json()
         except Exception:
-            body = {}
+            parsed = None
+        # A JSON array or scalar body used to flow straight into .get() and
+        # raise AttributeError out of the handler as a plain-text 500.
+        body = parsed if isinstance(parsed, dict) else {}
 
     name = body.get("name", "")
     if not name:
         raise HTTPException(status_code=400, detail={"messages": [
-            {"type": "ERROR", "text": "Token name is required"},
+            {"type": "ERROR",
+             "text": 'Cannot perform action "POST" without a target name to act on.'},
         ]})
 
     token = HecToken(
@@ -69,14 +76,14 @@ async def create_hec_token(
     )
     hec_token_repo.save(token)
     content = {"token": token.token, "index": token.index, "name": token.name}
-    return build_splunk_envelope([build_splunk_entry(name, content)], total=1)
+    entry = build_splunk_entry(name, content, collection="data/inputs/http")
+    return build_splunk_envelope([entry], total=1)
 
 
-@router.delete("/servicesNS/{owner}/splunk_httpinput/data/inputs/http/{name}")
+@router.delete("/services/data/inputs/http/{name}")
 def delete_hec_token(
-    owner: str,
     name: str,
-    current_user: dict = Depends(require_splunk_auth),
+    current_user: dict = Depends(require_splunk_admin),
 ) -> dict:
     """Delete an HEC token by name."""
     token = hec_token_repo.get_by_name(name)

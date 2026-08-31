@@ -33,7 +33,11 @@ async function fetchData(): Promise<void> {
     await ensureGraphAuth()
     const [devicesRes, profilesRes] = await Promise.all([
       graphIntuneApi.listAutopilot({ $top: 999 }),
-      graphClient.get('/v1.0/deviceManagement/windowsAutopilotDeploymentProfiles', { params: { $top: 999 } }) as Promise<{ value: AutopilotProfile[] }>,
+      // Deployment profiles are a beta resource in Graph — the vendored
+      // reference records `GET /beta/deviceManagement/windowsAutopilotDeploymentProfiles`
+      // and there is no v1.0 path for them, so this asked for something that
+      // does not exist and the page showed its empty state.
+      graphClient.get('/beta/deviceManagement/windowsAutopilotDeploymentProfiles', { params: { $top: 999 } }) as Promise<{ value: AutopilotProfile[] }>,
     ])
     devices.value = devicesRes.value ?? []
     profiles.value = profilesRes.value ?? []
@@ -69,12 +73,12 @@ onMounted(() => fetchData())
       <table class="w-full">
         <thead class="border-b border-s1-border">
           <tr>
-            <th class="table-header text-left">Serial Number</th>
-            <th class="table-header text-left">Model</th>
-            <th class="table-header text-left">Manufacturer</th>
-            <th class="table-header text-left">Group Tag</th>
-            <th class="table-header text-left">Enrollment State</th>
-            <th class="table-header text-left">Last Contact</th>
+            <th scope="col" class="table-header text-left">Serial Number</th>
+            <th scope="col" class="table-header text-left">Model</th>
+            <th scope="col" class="table-header text-left">Manufacturer</th>
+            <th scope="col" class="table-header text-left">Group Tag</th>
+            <th scope="col" class="table-header text-left">Enrollment State</th>
+            <th scope="col" class="table-header text-left">Last Contact</th>
           </tr>
         </thead>
         <tbody>
@@ -116,9 +120,9 @@ onMounted(() => fetchData())
       <table class="w-full">
         <thead class="border-b border-s1-border">
           <tr>
-            <th class="table-header text-left">Name</th>
-            <th class="table-header text-left">Description</th>
-            <th class="table-header text-left">Last Modified</th>
+            <th scope="col" class="table-header text-left">Name</th>
+            <th scope="col" class="table-header text-left">Description</th>
+            <th scope="col" class="table-header text-left">Last Modified</th>
           </tr>
         </thead>
         <tbody>

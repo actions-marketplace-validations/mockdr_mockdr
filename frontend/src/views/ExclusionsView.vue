@@ -107,12 +107,12 @@ onMounted(fetchList)
       <table v-else class="w-full text-sm">
         <thead class="border-b border-s1-border">
           <tr class="text-left text-xs text-s1-muted uppercase tracking-wide">
-            <th class="px-5 py-3">Value</th>
-            <th class="px-5 py-3">Type</th>
-            <th class="px-5 py-3">OS</th>
-            <th class="px-5 py-3">Mode</th>
-            <th class="px-5 py-3">Created</th>
-            <th class="px-5 py-3"></th>
+            <th scope="col" class="px-5 py-3">Value</th>
+            <th scope="col" class="px-5 py-3">Type</th>
+            <th scope="col" class="px-5 py-3">OS</th>
+            <th scope="col" class="px-5 py-3">Mode</th>
+            <th scope="col" class="px-5 py-3">Created</th>
+            <th scope="col" class="px-5 py-3"></th>
           </tr>
         </thead>
         <tbody>
@@ -126,7 +126,7 @@ onMounted(fetchList)
             <td class="px-5 py-3 text-s1-muted capitalize">{{ ex.mode }}</td>
             <td class="px-5 py-3 text-s1-muted text-xs">{{ ex.createdAt?.slice(0, 10) }}</td>
             <td class="px-5 py-3">
-              <button @click="removeExclusion(ex.id)" class="text-s1-muted hover:text-s1-danger transition-colors">
+              <button @click="removeExclusion(ex.id)" class="text-s1-muted hover:text-s1-danger transition-colors" aria-label="Remove exclusion">
                 <Trash2 class="w-4 h-4" />
               </button>
             </td>

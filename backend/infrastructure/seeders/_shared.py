@@ -314,6 +314,34 @@ def rand_ago(max_days: int = 90) -> str:
     return ago(days=random.randint(0, max_days), hours=random.randint(0, 23))
 
 
+def rand_after(earlier: str, max_days: int = 30) -> str:
+    """Return a timestamp at or after *earlier*, within *max_days* of it.
+
+    Seeders drew each timestamp of a pair independently — ``createdAt =
+    rand_ago(90)`` beside ``updatedAt = rand_ago(30)`` — with nothing stopping
+    the later field landing before the earlier one. Deriving the second from
+    the first makes the ordering invariant hold by construction.
+
+    Args:
+        earlier:  The timestamp the result must not precede.
+        max_days: How far after *earlier* the result may fall.
+
+    Returns:
+        Formatted timestamp string ``YYYY-MM-DDTHH:MM:SS.000Z``.
+    """
+    try:
+        base = datetime.strptime(earlier, "%Y-%m-%dT%H:%M:%S.000Z").replace(tzinfo=UTC)
+    except (TypeError, ValueError):
+        return rand_ago(max_days)
+
+    now = datetime.now(UTC)
+    span = min((now - base).total_seconds(), max_days * 86400)
+    if span <= 0:
+        return earlier
+    moment = base + timedelta(seconds=random.uniform(0, span))
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
 def passphrase() -> str:
     """Return a random four-word passphrase in ``XXXX-XXXX-XXXX-XXXX`` format.
 
@@ -326,6 +354,14 @@ def passphrase() -> str:
     )
 
 
+def _seeding_admin() -> tuple[str, str]:
+    """The admin record's id and name, or blanks before users are seeded."""
+    from repository.user_repo import user_repo  # noqa: PLC0415 - avoids a cycle
+
+    admin = next((u for u in user_repo.list_all() if u.fullName == "Admin User"), None)
+    return (admin.id, admin.fullName) if admin else ("", "")
+
+
 def make_policy(scope_id: str, scope_type: str) -> Policy:
     """Construct a default ``Policy`` domain object for a site or group.
 
@@ -336,6 +372,7 @@ def make_policy(scope_id: str, scope_type: str) -> Policy:
     Returns:
         A fully-populated :class:`~domain.policy.Policy` instance.
     """
+    creator = _seeding_admin()
     return Policy(
         id=new_id(),
         scopeId=scope_id,
@@ -350,6 +387,15 @@ def make_policy(scope_id: str, scope_type: str) -> Policy:
         scanOnWritten=True,
         autoMitigate=True,
         updatedAt=rand_ago(30),
+        # Declared on the policy and set by nothing, so the answer carried
+        # the swagger's example — `2018-02-27T04:49:26.257525Z` on every
+        # policy in an estate seeded around today.
+        createdAt=ago(days=365),
+        # And who made it. `userId` answered the swagger's example id, which
+        # names no user this mock serves; a client following the policy to
+        # its author found nobody.
+        userId=creator[0],
+        userFullName=creator[1],
         engines={
             "reputation": True, "staticAi": True, "behavioralAi": True,
             "cloud": True, "filelessAttack": True, "networkAttack": True,

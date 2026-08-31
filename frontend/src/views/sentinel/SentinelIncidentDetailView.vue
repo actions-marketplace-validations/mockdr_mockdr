@@ -259,11 +259,11 @@ onMounted(async () => {
             <table v-else class="w-full">
               <thead class="border-b border-s1-border">
                 <tr>
-                  <th class="table-header text-left">Alert Name</th>
-                  <th class="table-header text-left">Severity</th>
-                  <th class="table-header text-left">Product</th>
-                  <th class="table-header text-left">Status</th>
-                  <th class="table-header text-left">Generated</th>
+                  <th scope="col" class="table-header text-left">Alert Name</th>
+                  <th scope="col" class="table-header text-left">Severity</th>
+                  <th scope="col" class="table-header text-left">Product</th>
+                  <th scope="col" class="table-header text-left">Status</th>
+                  <th scope="col" class="table-header text-left">Generated</th>
                 </tr>
               </thead>
               <tbody>
@@ -327,7 +327,7 @@ onMounted(async () => {
                 v-model="newComment"
                 rows="3"
                 placeholder="Add a comment..."
-                class="w-full rounded-lg border border-s1-border bg-transparent text-s1-text text-sm p-3 focus:outline-none focus:border-green-600"
+                class="w-full rounded-lg border border-s1-border bg-transparent text-s1-text text-sm p-3 focus:outline-hidden focus:border-green-600"
               ></textarea>
               <div class="flex justify-end mt-2">
                 <button @click="addComment()" :disabled="actionLoading || !newComment.trim()"

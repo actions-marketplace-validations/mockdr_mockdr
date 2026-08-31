@@ -62,24 +62,26 @@ KNOWN_EXCEPTIONS: dict[str, set[str]] = {
 }
 
 ENDPOINTS: dict[str, tuple[str, str, str]] = {
-    "agents":           ("/web/api/v2.1/agents",                    "/agents",                    "list"),
-    "threats":          ("/web/api/v2.1/threats",                   "/threats",                   "list"),
-    "sites":            ("/web/api/v2.1/sites",                     "/sites",                     "sites"),
-    "groups":           ("/web/api/v2.1/groups",                    "/groups",                    "list"),
-    "exclusions":       ("/web/api/v2.1/exclusions",                "/exclusions",                "list"),
-    "users":            ("/web/api/v2.1/users",                     "/users",                     "list"),
-    "firewall":         ("/web/api/v2.1/firewall-control",          "/firewall-control",          "list"),
-    "alerts":           ("/web/api/v2.1/cloud-detection/alerts",    "/cloud-detection/alerts",    "list"),
-    "activities":       ("/web/api/v2.1/activities",                "/activities",                "list"),
-    "device-control":   ("/web/api/v2.1/device-control",            "/device-control",            "list"),
-    "iocs":             ("/web/api/v2.1/threat-intelligence/iocs",  "/threat-intelligence/iocs",  "list"),
-    "restrictions":     ("/web/api/v2.1/restrictions",              "/restrictions",              "list"),
+    "agents": ("/web/api/v2.1/agents", "/agents", "list"),
+    "threats": ("/web/api/v2.1/threats", "/threats", "list"),
+    "sites": ("/web/api/v2.1/sites", "/sites", "sites"),
+    "groups": ("/web/api/v2.1/groups", "/groups", "list"),
+    "exclusions": ("/web/api/v2.1/exclusions", "/exclusions", "list"),
+    "users": ("/web/api/v2.1/users", "/users", "list"),
+    "firewall": ("/web/api/v2.1/firewall-control", "/firewall-control", "list"),
+    "alerts": ("/web/api/v2.1/cloud-detection/alerts", "/cloud-detection/alerts", "list"),
+    "activities": ("/web/api/v2.1/activities", "/activities", "list"),
+    "device-control": ("/web/api/v2.1/device-control", "/device-control", "list"),
+    "iocs": ("/web/api/v2.1/threat-intelligence/iocs", "/threat-intelligence/iocs", "list"),
+    "restrictions": ("/web/api/v2.1/restrictions", "/restrictions", "list"),
 }
 
 
 # ── Swagger helpers ──────────────────────────────────────────────────────────
 
+
 def load_spec() -> dict[str, Any] | None:
+    """The vendored SentinelOne 2.1 swagger, or None when it was never fetched."""
     if not SWAGGER_PATH.exists():
         return None
     with open(SWAGGER_PATH) as f:
@@ -180,6 +182,7 @@ def get_spec_keys(spec: dict[str, Any], swagger_path: str, data_layout: str) -> 
 
 # ── Mock response helpers ────────────────────────────────────────────────────
 
+
 def extract_keys_from_value(
     spec: dict[str, Any],
     value: Any,
@@ -202,7 +205,11 @@ def extract_keys_from_value(
 
         if isinstance(v, dict) and v:
             # Recurse into populated dict
-            child_schema = field_schema if field_schema and "properties" in field_schema else {"properties": {}}
+            child_schema = (
+                field_schema
+                if field_schema and "properties" in field_schema
+                else {"properties": {}}
+            )
             keys.update(extract_keys_from_value(spec, v, child_schema, full))
 
         elif isinstance(v, list) and v and isinstance(v[0], dict):
@@ -289,6 +296,7 @@ def get_mock_keys(
 
 # ── Server management ────────────────────────────────────────────────────────
 
+
 def wait_for_server(base_url: str, timeout: int = 30) -> bool:
     """Wait until the server is reachable."""
     deadline = time.time() + timeout
@@ -310,10 +318,14 @@ def start_server() -> subprocess.Popen[bytes]:
     backend_dir = Path(__file__).resolve().parent.parent / "backend"
     proc = subprocess.Popen(
         [
-            sys.executable, "-m", "uvicorn",
+            sys.executable,
+            "-m",
+            "uvicorn",
             "main:app",
-            "--host", "0.0.0.0",
-            "--port", "8001",
+            "--host",
+            "127.0.0.1",  # the probe talks to its own process only
+            "--port",
+            "8001",
         ],
         cwd=str(backend_dir),
         stdout=subprocess.PIPE,
@@ -323,6 +335,7 @@ def start_server() -> subprocess.Popen[bytes]:
 
 
 # ── Reconciliation ───────────────────────────────────────────────────────────
+
 
 def _reconcile(spec_keys: set[str], mock_keys: set[str]) -> tuple[set[str], set[str]]:
     """Compute true missing/extra sets, accounting for depth mismatches.
@@ -366,8 +379,12 @@ def _reconcile(spec_keys: set[str], mock_keys: set[str]) -> tuple[set[str], set[
 
 # ── Main ─────────────────────────────────────────────────────────────────────
 
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Detect field drift between mock API and Swagger spec")
+    """Compare the mock responses with the swagger and report the drift."""
+    parser = argparse.ArgumentParser(
+        description="Detect field drift between mock API and Swagger spec"
+    )
     parser.add_argument(
         "--base-url",
         default="http://localhost:8001/web/api/v2.1",
@@ -382,6 +399,14 @@ def main() -> int:
         "--start-server",
         action="store_true",
         help="Auto-start the backend server before checking",
+    )
+    parser.add_argument(
+        "--require-spec",
+        action="store_true",
+        help=(
+            "Fail instead of skipping when the Swagger spec is absent. CI passes "
+            "this so a missing spec cannot masquerade as a passing check."
+        ),
     )
     args = parser.parse_args()
 
@@ -399,8 +424,15 @@ def main() -> int:
 
         spec = load_spec()
         if spec is None:
-            print(f"SKIPPED: Swagger spec not found at {SWAGGER_PATH}")
-            print("Field-drift check requires data/swagger_2_1.json (not committed).")
+            # Skipping quietly made this a check that could never fail: `data/`
+            # is gitignored, so the spec is never present in CI, and the job
+            # reported success without comparing anything.
+            print(f"Swagger spec not found at {SWAGGER_PATH}")
+            print("Fetch it with: scripts/fetch_swagger.sh")
+            if args.require_spec:
+                print("FAILED: --require-spec was given and no spec is available.")
+                return 1
+            print("SKIPPED: nothing was compared.")
             return 0
         has_drift = False
         total_endpoints = 0
@@ -416,7 +448,12 @@ def main() -> int:
 
             try:
                 mock_keys = get_mock_keys(
-                    spec, args.base_url, mock_path, args.token, layout, item_schema,
+                    spec,
+                    args.base_url,
+                    mock_path,
+                    args.token,
+                    layout,
+                    item_schema,
                 )
             except httpx.HTTPStatusError as exc:
                 print(f"  FAIL  {name}: HTTP {exc.response.status_code} from {mock_path}")

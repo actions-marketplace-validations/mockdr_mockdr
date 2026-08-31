@@ -1,13 +1,36 @@
 """Microsoft Defender for Endpoint Machine command handlers (mutations)."""
+
 from __future__ import annotations
 
+import time
 import uuid
-from dataclasses import asdict
 
+from domain.event_bus import MdeMachineUpdated, event_bus
+from domain.mde_machine import MdeMachine
 from domain.mde_machine_action import MdeMachineAction
 from repository.mde_machine_action_repo import mde_machine_action_repo
 from repository.mde_machine_repo import mde_machine_repo
 from utils.dt import utc_now
+from utils.mde_fixtures import complete_mde
+from utils.mde_serde import machine_name, to_mde_resource
+from utils.serde import record_dict
+
+
+def _publish_machine_updated(machine: MdeMachine) -> None:
+    """Persist a machine and bridge the change into Splunk and Sentinel.
+
+    The bridge subscribed to mde_machine_updated and nothing ever published
+    it, so isolating or scanning a machine changed its health status while the
+    downstream SIEMs saw nothing (ADR-009).
+    """
+    mde_machine_repo.save(machine)
+    event_bus.publish(
+        MdeMachineUpdated(
+            entity_id=machine.machineId,
+            payload=to_mde_resource(record_dict(machine), "machineId"),
+            timestamp=time.time(),
+        )
+    )
 
 
 def _create_action(
@@ -29,6 +52,7 @@ def _create_action(
     """
     now = utc_now()
     action = MdeMachineAction(
+        computerDnsName=machine_name(machine_id),
         actionId=str(uuid.uuid4()),
         type=action_type,
         status="Pending",
@@ -39,7 +63,7 @@ def _create_action(
         requestorComment=comment,
     )
     mde_machine_action_repo.save(action)
-    return asdict(action)
+    return complete_mde(to_mde_resource(record_dict(action), "actionId"), "machineaction")
 
 
 def isolate_machine(machine_id: str, body: dict) -> dict | None:
@@ -59,7 +83,7 @@ def isolate_machine(machine_id: str, body: dict) -> dict | None:
     if not machine:
         return None
     machine.healthStatus = "ImpairedCommunication"
-    mde_machine_repo.save(machine)
+    _publish_machine_updated(machine)
     comment = body.get("Comment", "")
     requestor = body.get("Requestor", "analyst@acmecorp.internal")
     return _create_action(machine_id, "Isolate", comment, requestor)
@@ -81,7 +105,7 @@ def unisolate_machine(machine_id: str, body: dict) -> dict | None:
     if not machine:
         return None
     machine.healthStatus = "Active"
-    mde_machine_repo.save(machine)
+    _publish_machine_updated(machine)
     comment = body.get("Comment", "")
     requestor = body.get("Requestor", "analyst@acmecorp.internal")
     return _create_action(machine_id, "Unisolate", comment, requestor)
@@ -157,7 +181,10 @@ def collect_investigation_package(machine_id: str, body: dict) -> dict | None:
     comment = body.get("Comment", "")
     requestor = body.get("Requestor", "analyst@acmecorp.internal")
     return _create_action(
-        machine_id, "CollectInvestigationPackage", comment, requestor,
+        machine_id,
+        "CollectInvestigationPackage",
+        comment,
+        requestor,
     )
 
 
@@ -175,7 +202,7 @@ def offboard_machine(machine_id: str, body: dict) -> dict | None:
     if not machine:
         return None
     machine.onboardingStatus = "CanBeOnboarded"
-    mde_machine_repo.save(machine)
+    _publish_machine_updated(machine)
     comment = body.get("Comment", "")
     requestor = body.get("Requestor", "analyst@acmecorp.internal")
     return _create_action(machine_id, "Offboard", comment, requestor)
@@ -206,3 +233,56 @@ def run_live_response(machine_id: str, body: dict) -> dict | None:
             mde_machine_action_repo.save(stored)
             action["commands"] = commands
     return action
+
+
+class InvalidMachineUpdateError(ValueError):
+    """A machine change MDE would refuse."""
+
+
+#: What MDE says a device is worth. The API refuses anything else.
+DEVICE_VALUES = ("Normal", "Low", "High")
+
+
+def update_machine(machine_id: str, body: dict) -> dict | None:
+    """Set a machine's tags or its device value, and answer the machine back.
+
+    MDE documents `machineTags` and `deviceValue` on this call and answers
+    the updated machine. mockdr served the six action routes under this
+    machine and answered 405 to the one that changes the machine itself.
+
+    Args:
+        machine_id: The GUID of the machine.
+        body: The request body.
+
+    Returns:
+        The updated machine as MDE renders it, or None if there is no such
+        machine.
+
+    Raises:
+        InvalidMachineUpdateError: A member is of the wrong shape, or names a
+            device value MDE does not have.
+    """
+    machine = mde_machine_repo.get(machine_id)
+    if machine is None:
+        return None
+
+    if "machineTags" in body:
+        tags = body["machineTags"]
+        if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+            msg = "machineTags must be a list of strings"
+            raise InvalidMachineUpdateError(msg)
+        machine.machineTags = list(tags)
+
+    if "deviceValue" in body:
+        value = body["deviceValue"]
+        if value not in DEVICE_VALUES:
+            msg = f"deviceValue must be one of {', '.join(DEVICE_VALUES)}"
+            raise InvalidMachineUpdateError(msg)
+        machine.deviceValue = value
+
+    mde_machine_repo.save(machine)
+    _publish_machine_updated(machine)
+    # The same rendering the GET beside it uses, so the two agree.
+    from application.mde_machines.queries import resource  # noqa: PLC0415
+
+    return resource(record_dict(machine))

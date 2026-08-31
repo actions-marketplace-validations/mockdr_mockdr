@@ -23,7 +23,48 @@ import os
 from fastapi import Depends, Header, HTTPException, Request
 
 from repository.store import store
-from utils.es_response import build_es_error_response
+from utils.es_response import (
+    ES_WWW_AUTHENTICATE,
+    build_es_auth_error,
+    build_es_error_response,
+    build_kbn_error_response,
+    build_kibana_error,
+)
+
+
+def _auth_error(request: Request | None, status: int, es_type: str, message: str) -> dict:
+    """Build an error body in the envelope the requested product uses.
+
+    These dependencies guard both mounts, but Elasticsearch and Kibana do not
+    share an error envelope — Kibana serves Boom payloads — so the body has to
+    follow the path the caller actually hit.
+
+    Args:
+        request:  Incoming request, used only to tell the two mounts apart.
+        status:   HTTP status code.
+        es_type:  Elasticsearch exception type, ignored for Kibana.
+        message:  Human-readable error description.
+
+    Returns:
+        Error body for whichever product owns the path.
+    """
+    if request is not None and request.url.path.startswith("/kibana"):
+        return build_kibana_error(request.url.path, status, message)
+    if es_type == "security_exception":
+        return build_es_auth_error(status, message)
+    return build_es_error_response(status, es_type, message)
+
+
+def _auth_headers(request: Request | None, status: int) -> dict[str, str] | None:
+    """Return the challenge headers Elasticsearch sends alongside a 401.
+
+    Elasticsearch emits ``WWW-Authenticate`` as a real response header as well
+    as inside the error body, and a client that follows RFC 7235 looks at the
+    header, not the JSON.  Kibana does not do this, so the mount decides.
+    """
+    if status != 401 or (request is not None and request.url.path.startswith("/kibana")):
+        return None
+    return {"WWW-Authenticate": ", ".join(ES_WWW_AUTHENTICATE)}
 
 # ── User credentials (read from env vars with mock defaults) ──────────────────
 
@@ -42,6 +83,19 @@ _WRITE_ROLES: frozenset[str] = frozenset({"admin", "analyst"})
 
 # ── Internal helpers ──────────────────────────────────────────────────────────
 
+class BasicHeaderError(Exception):
+    """A `Basic` header the cluster cannot read, in its own words.
+
+    8.15 tells the two apart: bytes that are not base64 are an *encoding*
+    failure, and base64 that decodes to something without a colon is a
+    *value* failure.  Both are 401s, and a client that logs the reason sees
+    which half of its header is wrong.  Measured.
+    """
+
+    ENCODING = "invalid basic authentication header encoding"
+    VALUE = "invalid basic authentication header value"
+
+
 def _decode_basic(header_value: str) -> dict | None:
     """Decode a Basic auth header and validate credentials.
 
@@ -50,14 +104,17 @@ def _decode_basic(header_value: str) -> dict | None:
 
     Returns:
         Dict with ``user`` and ``role`` if valid, or ``None``.
+
+    Raises:
+        BasicHeaderError: If the header cannot be read at all.
     """
     try:
-        decoded = base64.b64decode(header_value).decode("utf-8")
-    except Exception:
-        return None
+        decoded = base64.b64decode(header_value, validate=True).decode("utf-8")
+    except Exception as exc:
+        raise BasicHeaderError(BasicHeaderError.ENCODING) from exc
 
     if ":" not in decoded:
-        return None
+        raise BasicHeaderError(BasicHeaderError.VALUE)
 
     username, password = decoded.split(":", 1)
     user = _USERS.get(username)
@@ -94,12 +151,51 @@ def _decode_api_key(header_value: str) -> dict | None:
 
 # ── Public dependencies ──────────────────────────────────────────────────────
 
-async def require_es_auth(authorization: str = Header(None)) -> dict:
+def _attempted_user(authorization: str | None) -> str:
+    """``[name] `` for a Basic attempt, as Elasticsearch's message names it."""
+    if not authorization or not authorization.lower().startswith("basic "):
+        return ""
+    try:
+        name = base64.b64decode(authorization[6:]).decode("utf-8", "replace").split(":", 1)[0]
+    except Exception:
+        return ""
+    return f"[{name}] " if name else ""
+
+
+async def optional_es_auth(request: Request) -> dict | None:
+    """Return the caller's context if they authenticated, else ``None``.
+
+    For routes Kibana serves to anyone but answers more fully to a known
+    user. ``/api/status`` is the one that matters: unauthenticated it is
+    just ``{"status": {"overall": {"level": ...}}}``, authenticated it carries
+    name, uuid, version and metrics. Serving the full document to everyone
+    told an anonymous client things Kibana would not.
+    """
+    authorization = request.headers.get("authorization") or ""
+    scheme, _, value = authorization.partition(" ")
+    if scheme.lower() == "basic":
+        try:
+            return _decode_basic(value)
+        except BasicHeaderError:
+            # A header this route never had to read: it serves anyone, so a
+            # malformed one leaves the caller anonymous rather than refused.
+            # Kibana answers `/api/status` with 200 whatever the header says.
+            return None
+    if scheme.lower() == "apikey":
+        return _decode_api_key(value)
+    return None
+
+
+async def require_es_auth(
+    request: Request,
+    authorization: str = Header(None),
+) -> dict:
     """Validate Elastic Security authentication and return the user context.
 
     Supports both Basic and ApiKey authentication schemes.
 
     Args:
+        request:       Incoming request, used to pick the error envelope.
         authorization: Raw ``Authorization`` header value.
 
     Returns:
@@ -111,16 +207,47 @@ async def require_es_auth(authorization: str = Header(None)) -> dict:
     if not authorization:
         raise HTTPException(
             status_code=401,
-            detail=build_es_error_response(
-                401, "security_exception",
-                "missing authentication credentials",
+            detail=_auth_error(
+                request, 401, "security_exception",
+                f"missing authentication credentials for REST request [{request.url.path}]",
             ),
+            headers=_auth_headers(request, 401),
         )
 
     lower = authorization.lower()
 
+    # A scheme with nothing after it, and a scheme the cluster does not know,
+    # are both *missing* credentials rather than bad ones — measured on 8.15
+    # with `Basic`, `ApiKey` and `Zzz abc`.
+    scheme, _, credentials = authorization.partition(" ")
+    if not credentials.strip():
+        raise HTTPException(
+            status_code=401,
+            detail=_auth_error(
+                request, 401, "security_exception",
+                f"missing authentication credentials for REST request [{request.url.path}]",
+            ),
+            headers=_auth_headers(request, 401),
+        )
+    if scheme.lower() not in ("basic", "apikey", "bearer"):
+        raise HTTPException(
+            status_code=401,
+            detail=_auth_error(
+                request, 401, "security_exception",
+                f"missing authentication credentials for REST request [{request.url.path}]",
+            ),
+            headers=_auth_headers(request, 401),
+        )
+
     if lower.startswith("basic "):
-        result = _decode_basic(authorization[6:])
+        try:
+            result = _decode_basic(authorization[6:])
+        except BasicHeaderError as exc:
+            raise HTTPException(
+                status_code=401,
+                detail=_auth_error(request, 401, "security_exception", str(exc)),
+                headers=_auth_headers(request, 401),
+            ) from exc
     elif lower.startswith("apikey "):
         result = _decode_api_key(authorization[7:])
     elif lower.startswith("bearer "):
@@ -139,23 +266,33 @@ async def require_es_auth(authorization: str = Header(None)) -> dict:
         result = None
 
     if result is None:
+        # `ApiKey` and `Bearer` share one wording, which names neither the
+        # user nor the path; only `Basic` names the user it could not
+        # authenticate.  Measured on 8.15 for all three.
+        reason = (
+            f"unable to authenticate user {_attempted_user(authorization)}"
+            f"for REST request [{request.url.path}]"
+            if lower.startswith("basic ")
+            else "unable to authenticate with provided credentials and anonymous "
+                 "access is not allowed for this request"
+        )
         raise HTTPException(
             status_code=401,
-            detail=build_es_error_response(
-                401, "security_exception",
-                "unable to authenticate user",
-            ),
+            detail=_auth_error(request, 401, "security_exception", reason),
+            headers=_auth_headers(request, 401),
         )
 
     return result
 
 
 async def require_es_write(
+    request: Request,
     current: dict = Depends(require_es_auth),
 ) -> dict:
     """Require admin or analyst role for write operations.
 
     Args:
+        request: Incoming request, used to pick the error envelope.
         current: Injected by ``require_es_auth``.
 
     Returns:
@@ -165,11 +302,12 @@ async def require_es_write(
         HTTPException: 403 if the user role is not permitted to write.
     """
     if current.get("role") not in _WRITE_ROLES:
+        user = current.get("user", "")
         raise HTTPException(
             status_code=403,
-            detail=build_es_error_response(
-                403, "security_exception",
-                "action [write] is unauthorized for user [" + current.get("user", "") + "]",
+            detail=_auth_error(
+                request, 403, "security_exception",
+                f"action [write] is unauthorized for user [{user}]",
             ),
         )
     return current
@@ -178,24 +316,30 @@ async def require_es_write(
 async def require_kbn_xsrf(request: Request) -> None:
     """Validate the ``kbn-xsrf`` header on non-GET Kibana requests.
 
-    Kibana requires this header to prevent CSRF attacks. Any truthy value
-    is accepted.
+    Kibana requires this header to prevent CSRF attacks. Any truthy value is
+    accepted, and ``kbn-version`` satisfies the check on its own — Kibana's own
+    guard passes when *either* header is present, which is how its browser
+    client gets through without sending ``kbn-xsrf``.
 
     Args:
         request: The incoming FastAPI request.
 
     Raises:
-        HTTPException: 400 if the header is missing on a non-GET request.
+        HTTPException: 400 if neither header is present on a non-GET request.
     """
     if request.method.upper() in ("GET", "HEAD", "OPTIONS"):
         return
 
-    xsrf = request.headers.get("kbn-xsrf")
+    xsrf = request.headers.get("kbn-xsrf") or request.headers.get("kbn-version")
     if not xsrf:
+        # Always Kibana's Boom envelope, never the Security Solution one.
+        # The xsrf check is a platform pre-handler that fires before the
+        # request is routed, so it has no idea which plugin owns the path —
+        # picking the envelope by path here reported `{status_code}` on
+        # detection-engine routes where Kibana 8.15 sends `{statusCode, error}`.
         raise HTTPException(
             status_code=400,
-            detail=build_es_error_response(
-                400, "bad_request",
-                "Request must contain a kbn-xsrf header.",
+            detail=build_kbn_error_response(
+                400, "Request must contain a kbn-xsrf header.",
             ),
         )

@@ -1,0 +1,11 @@
+{
+ "route": "POST /public_api/v1/quarantine/status/",
+ "reply": [
+  {
+   "endpoint_id": "",
+   "file_path": "",
+   "file_hash": "",
+   "status": false
+  }
+ ]
+}

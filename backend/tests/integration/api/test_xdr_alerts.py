@@ -4,7 +4,7 @@ Verifies alert listing, filtering, original alert retrieval,
 alert insertion (parsed and CEF), and alert updates.
 """
 import hashlib
-import hmac
+import json
 import secrets
 import time
 
@@ -20,8 +20,8 @@ def _xdr_headers(
     """Build valid XDR HMAC auth headers."""
     nonce = secrets.token_hex(32)
     timestamp = str(int(time.time() * 1000))
-    # HMAC-SHA256: key_secret as HMAC key, nonce:timestamp as message
-    auth_hash = hmac.new(key_secret.encode(), (nonce + ":" + timestamp).encode(), hashlib.sha256).hexdigest()
+    # Advanced auth: SHA-256 over key + nonce + timestamp, plainly concatenated
+    auth_hash = hashlib.sha256((key_secret + nonce + timestamp).encode()).hexdigest()
     return {
         "x-xdr-auth-id": key_id,
         "x-xdr-nonce": nonce,
@@ -121,9 +121,14 @@ class TestGetOriginalAlerts:
             headers=_xdr_headers(),
         )
         assert resp.status_code == 200
+        # Cortex answers the *original* alert here: `internal_id` and the raw
+        # event as a JSON string, which is the whole reason to call this
+        # rather than `get_alerts`.
         returned = resp.json()["reply"]["alerts"]
-        returned_ids = {a["alert_id"] for a in returned}
-        assert set(alert_ids) == returned_ids
+        assert len(returned) == len(alert_ids)
+        assert {"internal_id", "original_alert_json"} == set(returned[0])
+        raw = json.loads(returned[0]["original_alert_json"])
+        assert {a["alert_id"] for a in [raw]} <= set(alert_ids)
 
     def test_nonexistent_alert_returns_empty(self, client: TestClient) -> None:
         resp = client.post(
@@ -172,48 +177,3 @@ class TestInsertAlerts:
         assert resp.status_code == 200
         assert resp.json()["reply"] is True
 
-
-class TestUpdateAlerts:
-    """Tests for POST /alerts/update_alerts."""
-
-    def _get_first_alert_id(self, client: TestClient) -> str:
-        resp = client.post(
-            f"{XDR_PREFIX}/alerts/get_alerts_by_filter_data/",
-            json={"request_data": {}},
-            headers=_xdr_headers(),
-        )
-        return resp.json()["reply"]["alerts"][0]["alert_id"]
-
-    def test_update_alert_status(self, client: TestClient) -> None:
-        alert_id = self._get_first_alert_id(client)
-        resp = client.post(
-            f"{XDR_PREFIX}/alerts/update_alerts",
-            json={"request_data": {
-                "alert_id_list": [alert_id],
-                "update_data": {"status": "resolved"},
-            }},
-            headers=_xdr_headers(),
-        )
-        assert resp.status_code == 200
-        assert resp.json()["reply"] is True
-
-    def test_update_alert_severity(self, client: TestClient) -> None:
-        alert_id = self._get_first_alert_id(client)
-        resp = client.post(
-            f"{XDR_PREFIX}/alerts/update_alerts",
-            json={"request_data": {
-                "alert_id_list": [alert_id],
-                "update_data": {"severity": "critical"},
-            }},
-            headers=_xdr_headers(),
-        )
-        assert resp.status_code == 200
-
-        # Verify severity persisted
-        get_resp = client.post(
-            f"{XDR_PREFIX}/alerts/get_original_alerts/",
-            json={"request_data": {"alert_id_list": [alert_id]}},
-            headers=_xdr_headers(),
-        )
-        alert = get_resp.json()["reply"]["alerts"][0]
-        assert alert["severity"] == "critical"

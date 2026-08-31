@@ -1,0 +1,7 @@
+{
+ "route": "POST /public_api/v1/hash_exceptions/blocklist/",
+ "reply": {
+  "added_hashes": [],
+  "excluded_hashes": []
+ }
+}

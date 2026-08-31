@@ -62,9 +62,9 @@ class TestGetAgent:
     def test_returns_single_agent(self, client: TestClient, auth_headers: dict) -> None:
         agents = client.get("/web/api/v2.1/agents", headers=auth_headers).json()["data"]
         agent_id = agents[0]["id"]
-        resp = client.get(f"/web/api/v2.1/agents/{agent_id}", headers=auth_headers)
+        resp = client.get(f"/web/api/v2.1/agents?ids={agent_id}", headers=auth_headers)
         assert resp.status_code == 200
-        assert resp.json()["data"]["id"] == agent_id
+        assert resp.json()["data"][0]["id"] == agent_id
 
     def test_unknown_id_returns_404(self, client: TestClient, auth_headers: dict) -> None:
         resp = client.get("/web/api/v2.1/agents/does-not-exist", headers=auth_headers)
@@ -72,7 +72,7 @@ class TestGetAgent:
 
     def test_no_internal_fields_in_single(self, client: TestClient, auth_headers: dict) -> None:
         agent_id = client.get("/web/api/v2.1/agents", headers=auth_headers).json()["data"][0]["id"]
-        agent = client.get(f"/web/api/v2.1/agents/{agent_id}", headers=auth_headers).json()["data"]
+        agent = client.get(f"/web/api/v2.1/agents?ids={agent_id}", headers=auth_headers).json()["data"][0]
         for field in _INTERNAL:
             assert field not in agent
 
@@ -81,11 +81,15 @@ class TestAgentCount:
     def test_returns_count_dict(self, client: TestClient, auth_headers: dict) -> None:
         resp = client.get("/web/api/v2.1/agents/count", headers=auth_headers)
         assert resp.status_code == 200
-        assert "count" in resp.json()["data"]
-        assert isinstance(resp.json()["data"]["count"], int)
+        # S1's own AgentsCountSchema_200 declares `total`, not `count`.
+        assert "total" in resp.json()["data"]
+        assert isinstance(resp.json()["data"]["total"], int)
+        assert "count" not in resp.json()["data"]
 
     def test_count_matches_list_total(self, client: TestClient, auth_headers: dict) -> None:
         total = client.get("/web/api/v2.1/agents", headers=auth_headers,
                            params={"limit": 1}).json()["pagination"]["totalItems"]
-        count = client.get("/web/api/v2.1/agents/count", headers=auth_headers).json()["data"]["count"]
+        count = client.get(
+            "/web/api/v2.1/agents/count", headers=auth_headers,
+        ).json()["data"]["total"]
         assert count == total

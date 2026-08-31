@@ -96,10 +96,15 @@ async function fetchAll(): Promise<void> {
   error.value = ''
   try {
     const [epRes, rulesRes, alertsRes, casesRes] = await Promise.all([
-      esEndpointsApi.list({ per_page: 50 }),
+      esEndpointsApi.list({ pageSize: 50 }),
       esRulesApi.find({ per_page: 50 }),
       esAlertsApi.search({ query: { match_all: {} }, size: 50 }),
-      esCasesApi.find({ per_page: 1 }),
+      // Kibana's Cases API takes `perPage` on the way in and answers
+      // `per_page` on the way out — an asymmetry it really has. The detection
+      // engine and exception lists beside it take `per_page`, which is why
+      // this was easy to get wrong: `per_page` here came back
+      // `invalid keys "per_page"` and the card showed nothing.
+      esCasesApi.find({ perPage: 1 }),
     ])
 
     endpoints.value = epRes.data ?? []
@@ -172,7 +177,7 @@ onUnmounted(() => clearInterval(timer))
       <div class="card p-5">
         <h3 class="text-sm font-semibold text-s1-text mb-4">Endpoint Status</h3>
         <div class="h-40">
-          <Doughnut v-if="!loading && endpoints.length" :data="statusChartData" :options="chartOptions" />
+          <Doughnut v-if="!loading && endpoints.length" :data="statusChartData" :options="chartOptions" aria-label="Endpoint Status" />
           <div v-else-if="!loading" class="flex items-center justify-center h-full text-s1-muted text-sm">No data</div>
           <LoadingSkeleton v-else :rows="3" />
         </div>
@@ -181,7 +186,7 @@ onUnmounted(() => clearInterval(timer))
       <div class="card p-5">
         <h3 class="text-sm font-semibold text-s1-text mb-4">Rule Severity</h3>
         <div class="h-40">
-          <Doughnut v-if="!loading && rules.length" :data="ruleSeverityChartData" :options="chartOptions" />
+          <Doughnut v-if="!loading && rules.length" :data="ruleSeverityChartData" :options="chartOptions" aria-label="Rule Severity" />
           <div v-else-if="!loading" class="flex items-center justify-center h-full text-s1-muted text-sm">No data</div>
           <LoadingSkeleton v-else :rows="3" />
         </div>
@@ -190,7 +195,7 @@ onUnmounted(() => clearInterval(timer))
       <div class="card p-5">
         <h3 class="text-sm font-semibold text-s1-text mb-4">Alert Status</h3>
         <div class="h-40">
-          <Doughnut v-if="!loading && alerts.length" :data="alertStatusChartData" :options="chartOptions" />
+          <Doughnut v-if="!loading && alerts.length" :data="alertStatusChartData" :options="chartOptions" aria-label="Alert Status" />
           <div v-else-if="!loading" class="flex items-center justify-center h-full text-s1-muted text-sm">No data</div>
           <LoadingSkeleton v-else :rows="3" />
         </div>

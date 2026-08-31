@@ -132,7 +132,6 @@ backend/tests/
 │       ├── test_cs_auth.py            # OAuth2 client-credentials token exchange
 │       ├── test_cs_hosts.py           # GET /devices/queries/devices/v1 + entities
 │       ├── test_cs_detections.py      # GET /detects/queries/detects/v1 + entities
-│       ├── test_cs_incidents.py       # GET /incidents/queries/incidents/v1 + entities
 │       ├── test_cs_host_groups.py     # GET /devices/queries/host-groups/v1 + CRUD
 │       ├── test_cs_iocs.py            # Custom IOC CRUD
 │       ├── test_cs_legacy_iocs.py     # Legacy IOC endpoints
@@ -255,7 +254,10 @@ Each vendor uses a different authentication mechanism. Tests must cover all erro
 ##### SentinelOne — ApiToken header
 
 - Header format: `Authorization: ApiToken <token>`
-- **Missing header** must return `401` with `{"errors": [...], "data": null}`.
+- **Missing header** must return `401` with `{"errors": [...]}` and **no** `data`
+  key — the schemas backing every error status in SentinelOne's own Swagger are
+  named `_NoDataSchema_<status>` and declare `errors` alone. The `title` is S1's
+  own wording (`Authentication Failed`), not the HTTP reason phrase.
 - **Wrong scheme** (e.g. `Bearer token`) must return `401`.
 - **Invalid token** (valid format, not in store) must return `401`.
 - **Valid admin token** must pass all guarded endpoints.
@@ -571,7 +573,23 @@ jobs:
     needs: [backend-quality, frontend-quality]
     steps:
       - playwright test                       # All critical flows must pass
+
+  hostile-inputs:
+    needs: [backend-quality]
+    steps:
+      - python scripts/fuzz_parsers.py        # No unintended parser exception
+      - python scripts/hostile_probe.py       # No crash path on any route
+
+  field-drift:
+    needs: [backend-quality]
+    steps:
+      - python scripts/field_drift.py --require-spec   # S1 responses vs the 2.1 swagger
 ```
+
+The remaining jobs (secret scanning, Docker build, Trivy, SBOM) gate the
+image. What runs before a release but not in CI — the conformance harness,
+`schema_drift.py`, `load_test.py` — is listed with the release checklist in
+`scripts/README.md`.
 
 **There is no `--allow-no-tests` flag. There is no `|| true` after any quality command.**
 

@@ -46,5 +46,28 @@ class SplunkEventRepository(Repository[SplunkEvent]):
         """Return the number of events in the given index."""
         return sum(1 for e in self.list_all() if e.index == index)
 
+    def counts_by_index(self) -> dict[str, int]:
+        """Every index's event count, in one pass over the events.
+
+        Counting per index meant a scan per index; the index listing needs
+        all of them at once.
+        """
+        counts: dict[str, int] = {}
+        for event in self.list_all():
+            counts[event.index] = counts.get(event.index, 0) + 1
+        return counts
+
+    def time_bounds_by_index(self) -> dict[str, tuple[float, float]]:
+        """The earliest and latest event time in each index, in one pass.
+
+        splunkd reports them as an index's ``minTime`` and ``maxTime``; an
+        index with no events reports neither.
+        """
+        bounds: dict[str, tuple[float, float]] = {}
+        for event in self.list_all():
+            first, last = bounds.get(event.index, (event.time, event.time))
+            bounds[event.index] = (min(first, event.time), max(last, event.time))
+        return bounds
+
 
 splunk_event_repo = SplunkEventRepository()

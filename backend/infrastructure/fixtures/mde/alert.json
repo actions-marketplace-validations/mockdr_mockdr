@@ -1,0 +1,72 @@
+{
+ "aadTenantId": "",
+ "alertCreationTime": "",
+ "alertDomains": "",
+ "alertFiles": "",
+ "alertIps": "",
+ "alertUser": "",
+ "assignedTo": null,
+ "category": "",
+ "classification": null,
+ "comments": [
+  {
+   "comment": "",
+   "createdBy": "",
+   "createdTime": ""
+  }
+ ],
+ "computerDnsName": "",
+ "description": "",
+ "detectionSource": "",
+ "detectorId": "",
+ "determination": null,
+ "evidence": [
+  {
+   "aadUserId": null,
+   "accountName": null,
+   "detectionStatus": null,
+   "domainName": null,
+   "entityType": "",
+   "evidenceCreationTime": "",
+   "fileName": null,
+   "filePath": null,
+   "ipAddress": null,
+   "parentProcessCreationTime": null,
+   "parentProcessFileName": null,
+   "parentProcessFilePath": null,
+   "parentProcessId": null,
+   "processCommandLine": null,
+   "processCreationTime": null,
+   "processId": null,
+   "registryHive": null,
+   "registryKey": null,
+   "registryValue": null,
+   "registryValueType": null,
+   "sha1": null,
+   "sha256": null,
+   "url": null,
+   "userPrincipalName": null,
+   "userSid": null
+  }
+ ],
+ "firstEventTime": "",
+ "id": "",
+ "incidentId": 0,
+ "investigationId": null,
+ "investigationState": "",
+ "lastEventTime": "",
+ "lastUpdateTime": "",
+ "machineId": "",
+ "mitreTechniques": [],
+ "rbacGroupName": "",
+ "relatedUser": {
+  "domainName": "",
+  "userName": ""
+ },
+ "resolvedTime": null,
+ "severity": "",
+ "status": "",
+ "threatFamilyName": null,
+ "threatName": null,
+ "title": ""
+}

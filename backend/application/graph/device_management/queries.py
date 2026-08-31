@@ -1,8 +1,6 @@
 """Read-side handlers for Microsoft Graph Device Management / Intune."""
 from __future__ import annotations
 
-from dataclasses import asdict
-
 from repository.graph.detected_app_repo import graph_detected_app_repo
 from repository.graph.managed_device_repo import graph_managed_device_repo
 from repository.store import store
@@ -11,8 +9,10 @@ from utils.graph_odata import (
     apply_odata_count,
     apply_odata_orderby,
     apply_odata_select,
+    select_fields,
 )
 from utils.graph_response import build_graph_list_response
+from utils.serde import record_dict
 
 
 def list_managed_devices(
@@ -38,7 +38,7 @@ def list_managed_devices(
     Returns:
         OData list response dict.
     """
-    records = [asdict(d) for d in graph_managed_device_repo.list_all()]
+    records = [record_dict(d) for d in graph_managed_device_repo.list_all()]
 
     if filter_str:
         records = apply_graph_filter(records, filter_str)
@@ -61,11 +61,12 @@ def list_managed_devices(
     )
 
 
-def get_managed_device(device_id: str) -> dict | None:
+def get_managed_device(device_id: str, select: str | None = None) -> dict | None:
     """Return a single managed device by ID.
 
     Args:
         device_id: The managed device's ``id``.
+        select:    OData ``$select`` expression.
 
     Returns:
         Device dict or ``None`` if not found.
@@ -73,25 +74,33 @@ def get_managed_device(device_id: str) -> dict | None:
     device = graph_managed_device_repo.get(device_id)
     if device is None:
         return None
-    return asdict(device)
+    return select_fields(record_dict(device), select)
 
 
 def list_detected_apps(
     top: int = 100,
     skip: int = 0,
+    filter_str: str | None = None,
+    select: str | None = None,
 ) -> dict:
     """Return detected apps with pagination.
 
     Args:
-        top:  Page size (``$top``).
-        skip: Number of records to skip (``$skip``).
+        top:        Page size (``$top``).
+        skip:       Number of records to skip (``$skip``).
+        filter_str: OData ``$filter`` expression.
+        select:     OData ``$select`` expression.
 
     Returns:
         OData list response dict.
     """
-    records = [asdict(a) for a in graph_detected_app_repo.list_all()]
+    records = [record_dict(a) for a in graph_detected_app_repo.list_all()]
+    if filter_str:
+        # Both were taken and dropped here: a client filtering for one app
+        # got every app, and read the first as though it were the match.
+        records = apply_graph_filter(records, filter_str)
     total = len(records)
-    page = records[skip : skip + top]
+    page = apply_odata_select(records[skip : skip + top], select)
     next_link = (
         f"https://graph.microsoft.com/v1.0/deviceManagement/detectedApps?$skip={skip + top}"
         if skip + top < total
@@ -122,7 +131,7 @@ def get_detected_app_devices(app_id: str) -> dict:
         for did in device_ids:
             device = graph_managed_device_repo.get(did)
             if device is not None:
-                devices.append(asdict(device))
+                devices.append(record_dict(device))
 
     return build_graph_list_response(
         value=devices,

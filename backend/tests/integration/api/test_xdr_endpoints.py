@@ -4,7 +4,6 @@ Verifies endpoint listing, filtering, isolation, scanning, deletion,
 policy retrieval, agent name updates, and file operations.
 """
 import hashlib
-import hmac
 import secrets
 import time
 
@@ -20,8 +19,8 @@ def _xdr_headers(
     """Build valid XDR HMAC auth headers."""
     nonce = secrets.token_hex(32)
     timestamp = str(int(time.time() * 1000))
-    # HMAC-SHA256: key_secret as HMAC key, nonce:timestamp as message
-    auth_hash = hmac.new(key_secret.encode(), (nonce + ":" + timestamp).encode(), hashlib.sha256).hexdigest()
+    # Advanced auth: SHA-256 over key + nonce + timestamp, plainly concatenated
+    auth_hash = hashlib.sha256((key_secret + nonce + timestamp).encode()).hexdigest()
     return {
         "x-xdr-auth-id": key_id,
         "x-xdr-nonce": nonce,
@@ -257,11 +256,13 @@ class TestUpdateAgentName:
     """Tests for POST /endpoints/update_agent_name/."""
 
     def test_update_agent_name(self, client: TestClient) -> None:
+        """The target is named by a ``filters`` block, as Cortex documents."""
         endpoint_id = _get_first_endpoint_id(client)
         resp = client.post(
             f"{XDR_PREFIX}/endpoints/update_agent_name/",
             json={"request_data": {
-                "endpoint_id": endpoint_id,
+                "filters": [{"field": "endpoint_id_list", "operator": "in",
+                             "value": [endpoint_id]}],
                 "alias": "My Custom Name",
             }},
             headers=_xdr_headers(),

@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
 
 from api.splunk_auth import require_splunk_auth
 from application.splunk.commands.saved_search import (
@@ -30,25 +31,36 @@ def list_searches(
     return list_saved_searches()
 
 
-@router.post("/services/saved/searches")
+@router.post("/services/saved/searches", response_model=None)
 async def create_search(
     request: Request,
     output_mode: str = "json",
     current_user: dict = Depends(require_splunk_auth),
-) -> dict:
+) -> JSONResponse:
     """Create a new saved search."""
     body = await _parse_body(request)
     name = body.get("name", "")
     search = body.get("search", "")
-    if not name or not search:
+    if not name:
         raise HTTPException(status_code=400, detail={"messages": [
-            {"type": "ERROR", "text": "name and search are required"},
+            {"type": "ERROR",
+             "text": 'Cannot perform action "POST" without a target name to act on.'},
+        ]})
+    if not search:
+        raise HTTPException(status_code=400, detail={"messages": [
+            {"type": "ERROR", "text": "search is required"},
+        ]})
+
+    if get_saved_search(name):
+        # A duplicate name replaced the existing search in place and reported
+        # success; Splunk answers 409.
+        raise HTTPException(status_code=409, detail={"messages": [
+            {"type": "ERROR", "text": f"Saved search '{name}' already exists"},
         ]})
 
     extra = {k: v for k, v in body.items() if k not in ("name", "search")}
     create_saved_search(name, search, **extra)
-    result = get_saved_search(name)
-    return result or {}
+    return JSONResponse(status_code=201, content=get_saved_search(name) or {})
 
 
 @router.get("/services/saved/searches/{name}")
@@ -61,7 +73,7 @@ def get_search(
     result = get_saved_search(name)
     if not result:
         raise HTTPException(status_code=404, detail={"messages": [
-            {"type": "ERROR", "text": f"Saved search '{name}' not found"},
+            {"type": "ERROR", "text": f"Could not find object id={name}"},
         ]})
     return result
 
@@ -78,7 +90,7 @@ async def update_search(
     ss = update_saved_search(name, **body)
     if not ss:
         raise HTTPException(status_code=404, detail={"messages": [
-            {"type": "ERROR", "text": f"Saved search '{name}' not found"},
+            {"type": "ERROR", "text": f"Could not find object id={name}"},
         ]})
     result = get_saved_search(name)
     return result or {}
@@ -92,7 +104,7 @@ def delete_search(
     """Delete a saved search."""
     if not delete_saved_search(name):
         raise HTTPException(status_code=404, detail={"messages": [
-            {"type": "ERROR", "text": f"Saved search '{name}' not found"},
+            {"type": "ERROR", "text": f"Could not find object id={name}"},
         ]})
     return {"messages": [{"type": "INFO", "text": f"Saved search '{name}' deleted"}]}
 
@@ -107,7 +119,7 @@ def dispatch_search(
     sid = dispatch_saved_search(name)
     if not sid:
         raise HTTPException(status_code=404, detail={"messages": [
-            {"type": "ERROR", "text": f"Saved search '{name}' not found"},
+            {"type": "ERROR", "text": f"Could not find object id={name}"},
         ]})
     return {"sid": sid}
 
@@ -122,7 +134,7 @@ def get_history(
     result = get_dispatch_history(name)
     if not result:
         raise HTTPException(status_code=404, detail={"messages": [
-            {"type": "ERROR", "text": f"Saved search '{name}' not found"},
+            {"type": "ERROR", "text": f"Could not find object id={name}"},
         ]})
     return result
 
@@ -134,6 +146,9 @@ async def _parse_body(request: Request) -> dict:
         form = await request.form()
         return {k: str(v) for k, v in form.items()}
     try:
-        return cast(dict[str, Any], await request.json())
+        parsed = await request.json()
     except Exception:
         return {}
+    # A JSON array or scalar was cast to dict unchecked, so the next .get()
+    # raised AttributeError out of the handler as a plain-text 500.
+    return cast(dict[str, Any], parsed) if isinstance(parsed, dict) else {}

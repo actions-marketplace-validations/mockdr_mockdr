@@ -4,7 +4,7 @@ build-backend = "setuptools.backends.legacy:build"
 
 [project]
 name = "mockdr"
-version = "0.1.0"
+version = "2.3.0"
 description = "Full-fidelity multi-EDR mock server (SentinelOne, CrowdStrike, MDE, Elastic Security, Cortex XDR, Splunk) for SOAR/SIEM integration testing"
 requires-python = ">=3.11"
 license = "LicenseRef-BSL-1.1"
@@ -62,7 +62,7 @@ addopts = [
     "--dist", "loadfile",
     "--cov=.",
     "--cov-report=term-missing",
-    "--cov-fail-under=55",
+    "--cov-fail-under=85",
     "-v",
 ]
 filterwarnings = [
@@ -151,11 +151,33 @@ convention = "google"
 "api/xdr_auth.py" = ["B008"]
 # store and utils use Any intentionally for generic record handling
 "repository/store.py" = ["ANN401"]
+# import_state keys heterogeneous domain objects.
+"application/dev/commands.py" = ["ANN401"]
 "utils/filtering.py" = ["ANN401"]
 "utils/pagination.py" = ["ANN401"]
 "utils/cs_fql.py" = ["ANN401"]
+"utils/xdr_filters.py" = ["ANN401"]
 "utils/es_query.py" = ["ANN401"]
+# A stored field value may be any JSON type; date parsing has to see it raw.
+"utils/es_datemath.py" = ["ANN401"]
+# A Splunk result value is genuinely any JSON type; CSV renders it raw.
+"utils/splunk/csv_output.py" = ["ANN401"]
+"utils/es_aggs.py" = ["ANN401"]
+"utils/es_ecs.py" = ["ANN401"]
 "utils/mde_odata.py" = ["ANN401"]
+# KQL and hunting rows are genuinely dynamic — a column may hold any type.
+"utils/mde_kql.py" = ["ANN401"]
+"application/mde_advanced_hunting/queries.py" = ["ANN401"]
+# An eval argument is genuinely any SPL value.
+"utils/splunk/spl_functions.py" = ["ANN401"]
+# A script assigns any JSON value to a field.
+"utils/es_painless.py" = ["ANN401"]
+# A document field is genuinely any JSON value; its type is what is inferred.
+"utils/es_mapping.py" = ["ANN401"]
+# SPL values are genuinely dynamic — a field may hold a string, number or list.
+"utils/splunk/spl_expr.py" = ["ANN401"]
+"utils/splunk/spl_exec.py" = ["ANN401"]
+"utils/splunk/kvstore_query.py" = ["ANN401"]
 "mockdr/testing.py" = ["ANN401"]
 # ASGI middleware — boilerplate patterns and non-crypto random for jitter/fault injection
 "api/middleware/**" = ["D107", "D102", "S311"]
@@ -170,5 +192,9 @@ convention = "google"
 # test files may have long assertion lines
 # test files use assert and hardcoded paths for mock data
 "tests/**" = ["D", "ANN", "E501", "N802", "S101", "S108"]
+# S314: the Splunk XML the mock itself just produced is not untrusted input.
+"tests/integration/api/splunk/test_splunk_output_mode.py" = [
+    "D", "ANN", "E501", "N802", "S101", "S108", "S314",
+]
 # Dev CLI binds 0.0.0.0 intentionally
 "main.py" = ["S104"]

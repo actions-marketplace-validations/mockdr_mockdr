@@ -12,6 +12,7 @@ def _mde_auth(client: TestClient) -> dict[str, str]:
         "client_id": "mde-mock-admin-client",
         "client_secret": "mde-mock-admin-secret",
         "grant_type": "client_credentials",
+        "scope": "https://api.securitycenter.microsoft.com/.default",
     })
     return {"Authorization": f"Bearer {resp.json()['access_token']}"}
 
@@ -19,7 +20,7 @@ def _mde_auth(client: TestClient) -> dict[str, str]:
 def _get_first_machine_id(client: TestClient, headers: dict) -> str:
     """Return the first machine ID from the listing."""
     resp = client.get("/mde/api/machines", headers=headers, params={"$top": 1})
-    return resp.json()["value"][0]["machineId"]
+    return resp.json()["value"][0]["id"]
 
 
 class TestListMachines:
@@ -44,9 +45,9 @@ class TestListMachines:
         resp = client.get("/mde/api/machines", headers=headers, params={"$top": 1})
         machine = resp.json()["value"][0]
         required_fields = [
-            "machineId", "computerDnsName", "osPlatform", "healthStatus",
+            "id", "computerDnsName", "osPlatform", "healthStatus",
             "riskScore", "exposureLevel", "lastSeen", "firstSeen",
-            "machineTags", "lastIpAddress", "agentVersion",
+            "machineTags", "lastIpAddress", "deviceValue", "osArchitecture",
         ]
         for field in required_fields:
             assert field in machine, f"Required field '{field}' missing from machine"
@@ -62,8 +63,8 @@ class TestListMachines:
         headers = _mde_auth(client)
         r1 = client.get("/mde/api/machines", headers=headers, params={"$top": 5, "$skip": 0})
         r2 = client.get("/mde/api/machines", headers=headers, params={"$top": 5, "$skip": 5})
-        ids1 = {m["machineId"] for m in r1.json()["value"]}
-        ids2 = {m["machineId"] for m in r2.json()["value"]}
+        ids1 = {m["id"] for m in r1.json()["value"]}
+        ids2 = {m["id"] for m in r2.json()["value"]}
         assert ids1.isdisjoint(ids2), "Paginated pages should not overlap"
 
     def test_filter_health_status(self, client: TestClient) -> None:
@@ -78,6 +79,98 @@ class TestListMachines:
         assert resp.status_code == 200
         for machine in body["value"]:
             assert machine["healthStatus"] == "Active"
+
+    def test_filter_contains_function(self, client: TestClient) -> None:
+        """$filter=contains(...) is served, not a 500.
+
+        The parser used to ask for an opening paren the tokeniser had already
+        consumed, so every contains()/startswith() filter raised and surfaced
+        as a 500 — on the exact syntax the XSOAR MDE integration sends.
+        """
+        headers = _mde_auth(client)
+        # The needle comes out of a name this install has, rather than being
+        # assumed: `'WS'` was hard-coded here and passed only because some
+        # generated name happened to contain it. `WKSTN` does not — the
+        # letters are not adjacent — so a seeder change that shifted the draw
+        # left the assertion looking for a substring nothing had.
+        every = client.get(
+            "/mde/api/machines", headers=headers, params={"$top": 100},
+        ).json()["value"]
+        assert every, "no machines to take a name from"
+        needle = every[0]["computerDnsName"][:4]
+        resp = client.get(
+            "/mde/api/machines",
+            headers=headers,
+            params={"$filter": f"contains(computerDnsName,'{needle}')", "$top": 100},
+        )
+        assert resp.status_code == 200
+        machines = resp.json()["value"]
+        assert machines, f"expected at least one machine whose name contains {needle!r}"
+        for machine in machines:
+            assert needle.lower() in machine["computerDnsName"].lower()
+
+    def test_filter_startswith_function(self, client: TestClient) -> None:
+        """$filter=startswith(...) anchors at the start of the value."""
+        headers = _mde_auth(client)
+        resp = client.get(
+            "/mde/api/machines",
+            headers=headers,
+            params={"$filter": "startswith(computerDnsName,'MAC')", "$top": 100},
+        )
+        assert resp.status_code == 200
+        machines = resp.json()["value"]
+        assert machines, "expected at least one MAC-* machine in the seed"
+        for machine in machines:
+            assert machine["computerDnsName"].lower().startswith("mac")
+
+    def test_filter_and_binds_tighter_than_or(self, client: TestClient) -> None:
+        """``x and y or z`` must parse as ``(x and y) or z``.
+
+        Records matching only the trailing ``or`` arm have to survive; the old
+        flat grouping evaluated ``x and (y or z)`` and dropped them.
+        """
+        headers = _mde_auth(client)
+        resp = client.get(
+            "/mde/api/machines",
+            headers=headers,
+            params={
+                "$filter": (
+                    "healthStatus eq 'NoSensorData' and osPlatform eq 'Nonexistent' "
+                    "or startswith(computerDnsName,'MAC')"
+                ),
+                "$top": 100,
+            },
+        )
+        assert resp.status_code == 200
+        machines = resp.json()["value"]
+        assert machines, "the or-arm alone should still match MAC-* machines"
+        for machine in machines:
+            assert machine["computerDnsName"].lower().startswith("mac")
+
+    def test_malformed_filter_returns_400_not_500(self, client: TestClient) -> None:
+        """A filter the parser cannot handle is a bad request, not a crash.
+
+        Real Defender answers 400. Letting the parse error escape produced a
+        500, which tells a client written against the vendor nothing.
+        """
+        headers = _mde_auth(client)
+        resp = client.get(
+            "/mde/api/machines",
+            headers=headers,
+            params={"$filter": "not (healthStatus eq 'Active')"},
+        )
+        assert resp.status_code == 400
+        assert "error" in resp.json()
+
+    def test_filter_tail_is_not_silently_dropped(self, client: TestClient) -> None:
+        """Unparsed trailing input must not widen the result set."""
+        headers = _mde_auth(client)
+        resp = client.get(
+            "/mde/api/machines",
+            headers=headers,
+            params={"$filter": "healthStatus eq 'Active') and osPlatform eq 'Windows10'"},
+        )
+        assert resp.status_code == 400
 
     def test_orderby_sorting(self, client: TestClient) -> None:
         """$orderby sorts the results."""
@@ -97,11 +190,11 @@ class TestListMachines:
         resp = client.get(
             "/mde/api/machines",
             headers=headers,
-            params={"$select": "machineId,computerDnsName", "$top": 3},
+            params={"$select": "id,computerDnsName", "$top": 3},
         )
         assert resp.status_code == 200
         for machine in resp.json()["value"]:
-            assert "machineId" in machine
+            assert "id" in machine
             assert "computerDnsName" in machine
             # Other fields should be absent
             assert "healthStatus" not in machine
@@ -115,7 +208,7 @@ class TestGetMachine:
         machine_id = _get_first_machine_id(client, headers)
         resp = client.get(f"/mde/api/machines/{machine_id}", headers=headers)
         assert resp.status_code == 200
-        assert resp.json()["machineId"] == machine_id
+        assert resp.json()["id"] == machine_id
 
     def test_nonexistent_machine_returns_404(self, client: TestClient) -> None:
         headers = _mde_auth(client)
@@ -186,7 +279,7 @@ class TestMachineActions:
         body = resp.json()
         assert body["type"] == "Isolate"
         assert body["machineId"] == machine_id
-        assert "actionId" in body
+        assert "id" in body
 
     def test_unisolate_machine(self, client: TestClient) -> None:
         headers = _mde_auth(client)

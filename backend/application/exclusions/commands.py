@@ -1,10 +1,14 @@
-from dataclasses import asdict
 
 from domain.exclusion import Exclusion
 from repository.activity_repo import activity_repo
 from repository.exclusion_repo import exclusion_repo
 from utils.dt import utc_now
 from utils.id_gen import new_id
+from utils.serde import record_dict
+
+
+class InvalidExclusionError(ValueError):
+    """Raised when an exclusion body is not a shape S1 accepts."""
 
 
 def create_exclusion(body: dict, user_id: str | None) -> dict:
@@ -17,7 +21,13 @@ def create_exclusion(body: dict, user_id: str | None) -> dict:
     Returns:
         Dict with ``data`` as a single-element list containing the new exclusion.
     """
-    data = body.get("data") or body
+    payload = body.get("data") or body
+    # S1 accepts a list under `data` for bulk creation. Calling .get() on
+    # it raised AttributeError straight out of the handler as a 500.
+    data = payload[0] if isinstance(payload, list) and payload else payload
+    if not isinstance(data, dict):
+        msg = "data must be an object or a non-empty array of objects"
+        raise InvalidExclusionError(msg)
     eid = new_id()
     exclusion = Exclusion(
         id=eid,
@@ -35,10 +45,17 @@ def create_exclusion(body: dict, user_id: str | None) -> dict:
         description=data.get("description", ""),
         siteId=data.get("siteId", ""),
         scope=data.get("scope", {"tenant": True}),
+        # Three members the swagger documents and the record already had a
+        # place for. The create listed the ones it read and these were not
+        # among them, so `?inject=true` and a `pathExclusionType` were
+        # answered 200, dropped, and read back as the defaults.
+        actions=data.get("actions", []),
+        inject=bool(data.get("inject", False)),
+        pathExclusionType=data.get("pathExclusionType"),
     )
     exclusion_repo.save(exclusion)
     activity_repo.create(128, "Exclusion added", user_id=user_id, site_id=exclusion.siteId)
-    return {"data": [asdict(exclusion)]}
+    return {"data": [record_dict(exclusion)]}
 
 
 def update_exclusion(exclusion_id: str, body: dict, user_id: str | None) -> dict | None:
@@ -55,7 +72,13 @@ def update_exclusion(exclusion_id: str, body: dict, user_id: str | None) -> dict
     existing = exclusion_repo.get(exclusion_id)
     if existing is None:
         return None
-    data = body.get("data") or body
+    payload = body.get("data") or body
+    # S1 accepts a list under `data` for bulk creation. Calling .get() on
+    # it raised AttributeError straight out of the handler as a 500.
+    data = payload[0] if isinstance(payload, list) and payload else payload
+    if not isinstance(data, dict):
+        msg = "data must be an object or a non-empty array of objects"
+        raise InvalidExclusionError(msg)
     updatable = (
         "type", "value", "osType", "mode", "source", "description",
         "scopeName", "scopePath", "scope", "actions", "pathExclusionType",
@@ -67,7 +90,7 @@ def update_exclusion(exclusion_id: str, body: dict, user_id: str | None) -> dict
     existing.updatedAt = utc_now()
     exclusion_repo.save(existing)
     activity_repo.create(129, "Exclusion updated", user_id=user_id, site_id=existing.siteId)
-    return {"data": asdict(existing)}
+    return {"data": record_dict(existing)}
 
 
 def delete_exclusion(exclusion_id: str, user_id: str | None = None) -> dict:

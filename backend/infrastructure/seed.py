@@ -74,7 +74,7 @@ from infrastructure.seeders.graph.graph_files import seed_graph_files
 from infrastructure.seeders.graph.graph_teams import seed_graph_teams
 from infrastructure.seeders.sentinel.incident_seeder import seed_sentinel_incidents
 from infrastructure.seeders.sentinel.sentinel_seeder import seed_sentinel_infrastructure
-from infrastructure.seeders.sites import seed_sites
+from infrastructure.seeders.sites import resync_site_licences, seed_sites
 from infrastructure.seeders.splunk.edr_event_seeder import seed_edr_events
 from infrastructure.seeders.splunk.splunk_seeder import seed_splunk_infrastructure
 from infrastructure.seeders.tags import seed_tags
@@ -89,8 +89,17 @@ from infrastructure.seeders.xdr_endpoints import seed_xdr_endpoints
 from infrastructure.seeders.xdr_hash_exceptions import seed_xdr_hash_exceptions
 from infrastructure.seeders.xdr_incidents import seed_xdr_incidents
 from infrastructure.seeders.xdr_iocs import seed_xdr_iocs
+from infrastructure.seeders.xdr_rbac import seed_xdr_users
 from infrastructure.seeders.xdr_scripts import seed_xdr_scripts
 from repository.store import store
+from utils import id_gen
+
+
+#: What every draw in this install comes from. A test sweeps the seeders
+#: over other values of it, because an invariant that holds for one draw is
+#: not an invariant: a rule created today and updated eleven hours earlier
+#: waited in `seed_es_rules` until an unrelated change shifted the stream.
+SEED = 42
 
 
 def generate_all() -> None:
@@ -100,9 +109,12 @@ def generate_all() -> None:
     in dependency order.  The RNG is re-seeded at entry so repeated calls
     always produce the same data set.
     """
-    random.seed(42)
+    random.seed(SEED)
     fake = Faker()
-    Faker.seed(42)
+    Faker.seed(SEED)
+    # Ids and uuids came from secrets/uuid4, neither of which can be seeded, so
+    # the docstring's promise held for attributes but not for identifiers.
+    id_gen.reseed(SEED)
 
     store.clear_all()
     reset_registry()
@@ -114,6 +126,9 @@ def generate_all() -> None:
     admin_user_id = user_ids[0] if user_ids else ""
     seed_tags(fake, account_id, account_name, site_ids, group_ids_by_site, admin_user_id)
     agent_ids = seed_agents(fake, account_id, account_name, group_ids_by_site)
+    # A site's active licences are the agents installed on it, and the agents
+    # only exist now.
+    resync_site_licences()
 
     seed_threats(fake, agent_ids)
     seed_alerts(fake, agent_ids)
@@ -131,13 +146,15 @@ def generate_all() -> None:
     # ── CrowdStrike Falcon seeders ──────────────────────────────────────────
     seed_cs_oauth_clients()
     cs_host_ids = seed_cs_hosts(fake)
-    cs_detection_ids = seed_cs_detections(fake, cs_host_ids)
-    seed_cs_incidents(fake, cs_host_ids, cs_detection_ids)
+    # The console's users come first: detections, incidents and cases are
+    # assigned to them, and each used to invent somebody of its own.
+    cs_users = seed_cs_users(fake)
+    cs_detection_ids = seed_cs_detections(fake, cs_host_ids, cs_users)
+    seed_cs_incidents(fake, cs_host_ids, cs_detection_ids, cs_users)
     seed_cs_iocs(fake)
     seed_cs_host_groups(fake, cs_host_ids)
-    seed_cs_users(fake)
-    seed_cs_quarantine(fake, cs_host_ids)
-    seed_cs_cases(fake, cs_detection_ids)
+    seed_cs_quarantine(fake, cs_host_ids, cs_detection_ids)
+    seed_cs_cases(fake, cs_detection_ids, cs_users)
 
     # ── Microsoft Defender for Endpoint seeders ──────────────────────────────
     seed_mde_oauth_clients()
@@ -159,8 +176,10 @@ def generate_all() -> None:
 
     # ── Cortex XDR seeders ───────────────────────────────────────────────────
     seed_xdr_api_keys()
+    # The directory first: incidents are assigned to people in it.
+    xdr_users = seed_xdr_users(fake)
     xdr_endpoint_ids = seed_xdr_endpoints(fake)
-    xdr_incident_ids = seed_xdr_incidents(fake, xdr_endpoint_ids)
+    xdr_incident_ids = seed_xdr_incidents(fake, xdr_endpoint_ids, xdr_users)
     seed_xdr_alerts(fake, xdr_incident_ids, xdr_endpoint_ids)
     seed_xdr_scripts()
     seed_xdr_iocs(fake)

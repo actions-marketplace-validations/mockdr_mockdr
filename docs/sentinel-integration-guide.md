@@ -20,6 +20,26 @@ MockDR includes a full-fidelity Microsoft Sentinel SIEM mock that runs on the sa
 | Client ID | `sentinel-mock-client-id` |
 | Client Secret | `sentinel-mock-client-secret` |
 | Token Endpoint | `POST /sentinel/oauth2/v2.0/token` |
+| Tenant-scoped form | `POST /sentinel/{tenant}/oauth2/v2.0/token` |
+
+Real Entra ID scopes the token endpoint to a tenant
+(`https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token`); both shapes
+work here, so a client built against the real service needs no special-casing.
+The tenant segment takes the mock tenant's GUID
+(`a1b2c3d4-e5f6-7890-abcd-ef1234567890`) or its verified domain
+(`acmecorp.onmicrosoft.com`); see the
+[Graph integration guide](graph-integration-guide.md) for the validation rules
+and `MOCKDR_STRICT_TENANT`.
+
+## api-version
+
+Every management-plane request needs `?api-version=`, as Azure Resource Manager
+requires. A missing parameter is answered with `400 MissingApiVersionParameter`
+and an implausible one (`v1`, `2024`, a pre-2019 date) with
+`400 InvalidApiVersionParameter`; any well-formed version from 2019 onwards is
+served, `-preview` included. The Log Analytics query endpoint
+(`/sentinel/v1/workspaces/{id}/query`) belongs to api.loganalytics.io, not ARM,
+and takes no api-version.
 
 ## Default Workspace
 
@@ -65,7 +85,14 @@ SecurityIncident | where Status == "New" | take 50
 SecurityAlert | where Severity in ("High", "Medium")
 SecurityIncident | summarize count() by Severity
 SecurityIncident | project Title, Severity, Status | sort by CreatedTime desc
+SentinelOne_CL | summarize max(TimeGenerated)
 ```
+
+The four custom tables the workspace's data connectors advertise —
+`SentinelOne_CL`, `CrowdStrikeFalcon_CL`, `ElasticSecurity_CL`,
+`PaloAltoCortexXDR_CL` — answer the events the same install has ingested
+from those products, each row carrying the `TimeGenerated` a workspace
+orders custom logs by.
 
 ## Example curl Commands
 
@@ -92,5 +119,5 @@ curl -X POST http://localhost:8001/sentinel/v1/workspaces/mockdr-workspace/query
 
 ### Health Check
 ```bash
-curl http://localhost:8001/sentinel/providers/Microsoft.SecurityInsights/operations
+curl "http://localhost:8001/sentinel/providers/Microsoft.SecurityInsights/operations?api-version=2024-03-01"
 ```

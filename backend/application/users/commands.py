@@ -1,5 +1,4 @@
 import secrets
-from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 
 from domain.user import User
@@ -9,6 +8,7 @@ from repository.user_repo import user_repo
 from utils.dt import utc_now
 from utils.id_gen import new_id
 from utils.internal_fields import USER_INTERNAL_FIELDS
+from utils.serde import record_dict
 from utils.strip import strip_fields
 
 _TOKEN_TTL_DAYS = 180
@@ -69,12 +69,16 @@ def create_user(data: dict) -> dict:
         fullNameReadOnly=False,
         groupsReadOnly=False,
         canGenerateApiToken=True,
+        allowRemoteShell=bool(data.get("allowRemoteShell", False)),
         isSystem=False,
         scopeRoles=data.get("scopeRoles", [
             {"id": scope_role_id, "roleId": role_id, "roleName": role, "roles": [role]}
         ]),
-        siteRoles=[],
-        tenantRoles=[],
+        # All three are documented on the create body. They were hard-coded,
+        # so a user created with `allowRemoteShell` or with scoped roles came
+        # back without them and read back the same way.
+        siteRoles=data.get("siteRoles", []),
+        tenantRoles=data.get("tenantRoles", []),
         apiToken=None,
         role=role,
         accountId=acct_id,
@@ -88,7 +92,7 @@ def create_user(data: dict) -> dict:
         "expiresAt": _expires_at(),
     })
 
-    result = strip_fields(asdict(user), USER_INTERNAL_FIELDS)
+    result = strip_fields(record_dict(user), USER_INTERNAL_FIELDS)
     result["apiToken"] = token   # expose only at creation time
     return {"data": result}
 
@@ -110,11 +114,33 @@ def update_user(user_id: str, data: dict) -> dict | None:
         user.scope = data["scope"]
     if "twoFaEnabled" in data:
         user.twoFaEnabled = data["twoFaEnabled"]
+    # Three more the swagger documents on this body and the record holds.
+    for member in ("allowRemoteShell", "canGenerateApiToken", "siteRoles", "tenantRoles"):
+        if member in data:
+            setattr(user, member, data[member])
     if "role" in data:
         user.role = data["role"]
         user.lowestRole = data["role"]
+        # Authorisation reads the role off the token record, which was written
+        # once at token creation and never revisited. Demoting a user
+        # therefore left their existing token authorising everything the old
+        # role allowed — the demotion took effect in the user list and nowhere
+        # else.
+        _sync_token_role(user)
+
     user_repo.save(user)
-    return {"data": strip_fields(asdict(user), USER_INTERNAL_FIELDS)}
+    return {"data": strip_fields(record_dict(user), USER_INTERNAL_FIELDS)}
+
+
+def _sync_token_role(user: User) -> None:
+    """Propagate a role change to the user's live API token."""
+    if not user._apiToken:
+        return
+    record = user_repo.get_token_record(user._apiToken)
+    if not record:
+        return
+    record["role"] = user.role
+    user_repo.save_token(user._apiToken, record)
 
 
 def delete_user(user_id: str) -> dict:
@@ -175,11 +201,11 @@ def get_api_token_details(user_id: str) -> dict | None:
     record = user_repo.get_token_record(user._apiToken)
     if not record:
         return None
+    # Metadata only. The spec's ApiTokenDetailSchema declares exactly
+    # `createdAt` and `expiresAt` — returning the token itself let any
+    # authenticated caller read the admin's credential and act as them, and no
+    # real console discloses it here.
     return {"data": {
-        "id": user_id,
-        "userId": user_id,
-        "token": user._apiToken,
-        "expiresAt": record.get("expiresAt"),
         "createdAt": user.dateJoined,
-        "updatedAt": user.dateJoined,
+        "expiresAt": record.get("expiresAt"),
     }}

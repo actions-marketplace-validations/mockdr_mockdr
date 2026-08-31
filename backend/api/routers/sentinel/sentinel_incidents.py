@@ -9,7 +9,11 @@ from api.sentinel_auth import require_sentinel_auth
 from application.sentinel.commands import comments as comment_cmds
 from application.sentinel.commands import incidents as incident_cmds
 from application.sentinel.queries import incidents as incident_queries
+from repository.sentinel.incident_comment_repo import sentinel_incident_comment_repo
+from repository.sentinel.incident_repo import sentinel_incident_repo
+from utils.sentinel.preconditions import check_if_match
 from utils.sentinel.response import build_arm_error, build_arm_resource
+from utils.vendor_errors import build_vendor_error
 
 router = APIRouter(tags=["Sentinel Incidents"])
 
@@ -28,6 +32,7 @@ def list_incidents(
     subscription_id: str,
     resource_group: str,
     workspace: str,
+    request: Request,
     filter: str = Query(default=None, alias="$filter"),
     orderby: str = Query(default=None, alias="$orderby"),
     top: int = Query(default=None, alias="$top"),
@@ -41,6 +46,7 @@ def list_incidents(
         orderby=orderby or "",
         top=min(top or 50, 1000),
         skip_token=skip_token or "",
+        request_url=str(request.url),
     )
 
 
@@ -58,7 +64,7 @@ def get_incident(
     if not result:
         raise HTTPException(
             status_code=404,
-            detail=build_arm_error("NotFound", f"Incident '{incident_id}' not found"),
+            detail=build_arm_error("ResourceNotFound", f"Incident '{incident_id}' not found"),
         )
     return result
 
@@ -75,6 +81,15 @@ async def create_or_update_incident(
 ) -> dict:
     """Create or update an incident."""
     body = await request.json()
+    if not isinstance(body, dict):
+        # A JSON null or array reached `.get` on the wrong type and 500ed.
+        raise HTTPException(
+            status_code=400,
+            detail=build_vendor_error("sentinel", 400, "Request body must be a JSON object"),
+        )
+    existing = sentinel_incident_repo.get(incident_id)
+    if existing is not None:
+        check_if_match(request.headers.get("if-match"), existing.etag)
     properties = body.get("properties", {})
     incident_cmds.create_or_update_incident(incident_id, properties)
     return incident_queries.get_incident(incident_id) or {}
@@ -93,7 +108,7 @@ def delete_incident(
     if not incident_cmds.delete_incident(incident_id):
         raise HTTPException(
             status_code=404,
-            detail=build_arm_error("NotFound", f"Incident '{incident_id}' not found"),
+            detail=build_arm_error("ResourceNotFound", f"Incident '{incident_id}' not found"),
         )
     return {}
 
@@ -174,7 +189,7 @@ def get_incident_comment(
             return cast(dict[str, Any], c)
     raise HTTPException(
         status_code=404,
-        detail=build_arm_error("NotFound", f"Comment '{comment_id}' not found"),
+        detail=build_arm_error("ResourceNotFound", f"Comment '{comment_id}' not found"),
     )
 
 
@@ -191,12 +206,24 @@ async def create_or_update_comment(
 ) -> dict:
     """Create or update a comment on an incident."""
     body = await request.json()
+    if not isinstance(body, dict):
+        # A JSON null or array reached `.get` on the wrong type and 500ed.
+        raise HTTPException(
+            status_code=400,
+            detail=build_vendor_error("sentinel", 400, "Request body must be a JSON object"),
+        )
+    known = sentinel_incident_comment_repo.get(comment_id)
+    if known is not None:
+        check_if_match(request.headers.get("if-match"), known.etag)
     message = body.get("properties", {}).get("message", "")
-    comment = comment_cmds.create_or_update_comment(incident_id, comment_id, message)
+    comment = comment_cmds.create_or_update_comment(
+        incident_id, comment_id, message, str(_auth.get("client_id", "")),
+    )
     return build_arm_resource("incidentComments", comment.comment_id, {
         "message": comment.message,
-        "author": {"name": comment.author_name, "email": comment.author_email},
+        "author": incident_queries.client_info(comment),
         "createdTimeUtc": comment.created_time_utc,
+        "lastModifiedTimeUtc": comment.last_modified_time_utc,
     }, etag=comment.etag)
 
 
@@ -244,6 +271,12 @@ async def create_or_update_relation(
 ) -> dict:
     """Create or update a relation (stub)."""
     body = await request.json()
+    if not isinstance(body, dict):
+        # A JSON null or array reached `.get` on the wrong type and 500ed.
+        raise HTTPException(
+            status_code=400,
+            detail=build_vendor_error("sentinel", 400, "Request body must be a JSON object"),
+        )
     return cast(dict[str, Any], body)
 
 

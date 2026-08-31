@@ -1,8 +1,10 @@
-from dataclasses import asdict
 
+from application.documented_filters import DOCUMENTED_FILTERS
 from repository.threat_repo import threat_repo
-from utils.filtering import FilterSpec, apply_filters
-from utils.pagination import THREAT_CURSOR, build_list_response, build_single_response, paginate
+from utils.filtering import FilterSpec, apply_filters, apply_query_options
+from utils.nested import get_nested
+from utils.pagination import THREAT_CURSOR, build_list_response, paginate
+from utils.serde import record_dict
 from utils.strip import strip_fields
 
 # Internal fields stored on Threat but never returned in list/get responses
@@ -19,7 +21,7 @@ FILTER_SPECS = [
     FilterSpec("analystVerdicts", "threatInfo.analystVerdict", "in"),
     FilterSpec("incidentStatuses", "threatInfo.incidentStatus", "in"),
     FilterSpec("confidenceLevels", "threatInfo.confidenceLevel", "in"),
-    FilterSpec("resolved", "threatInfo.resolved", "bool"),
+    FilterSpec("resolved", "threatInfo.resolved", "bool", kind="boolean"),
     FilterSpec("contentHashes", "threatInfo.sha1", "in"),
     FilterSpec("threatName", "threatInfo.threatName", "contains"),
     FilterSpec(
@@ -32,21 +34,40 @@ FILTER_SPECS = [
 ]
 
 
+def public_threat(record: dict) -> dict:
+    """The record as the API lists it.
+
+    Internal fields and the undeclared ``agentDetectionInfo.agentComputerName``
+    are removed.
+    """
+    record = strip_fields(record, _INTERNAL)
+    info = record.get("agentDetectionInfo")
+    if isinstance(info, dict) and "agentComputerName" in info:
+        record = {
+            **record,
+            "agentDetectionInfo": {k: v for k, v in info.items() if k != "agentComputerName"},
+        }
+    return record
+
+
 def list_threats(params: dict, cursor: str | None, limit: int) -> dict:
     """Return a filtered, paginated list of threats sorted by creation date."""
-    records = [asdict(t) for t in threat_repo.list_all()]
-    filtered = apply_filters(records, params, FILTER_SPECS)
-    filtered.sort(key=lambda r: (r.get("threatInfo") or {}).get("createdAt", ""), reverse=True)
+    # Filtered and sorted on the stored records; only the page becomes dicts.
+    filtered = apply_filters(
+        threat_repo.list_all(),
+        params,
+        FILTER_SPECS + DOCUMENTED_FILTERS.get("/threats", []),
+    )
+    filtered.sort(key=lambda t: get_nested(t, "threatInfo.createdAt") or "", reverse=True)
+    filtered = apply_query_options(
+        filtered, params, FILTER_SPECS + DOCUMENTED_FILTERS.get("/threats", []))
     page, next_cursor, total = paginate(filtered, cursor, limit, THREAT_CURSOR)
-    return build_list_response([strip_fields(r, _INTERNAL) for r in page], next_cursor, total)
-
-
-def get_threat(threat_id: str) -> dict | None:
-    """Return a single threat by ID with internal fields stripped, or None."""
-    threat = threat_repo.get(threat_id)
-    if not threat:
-        return None
-    return build_single_response(strip_fields(asdict(threat), _INTERNAL))
+    return build_list_response(
+        [public_threat(record_dict(t)) for t in page],
+        next_cursor,
+        total,
+        definition="threats.schemas_ThreatSchema_many_200",
+    )
 
 
 def get_threat_timeline(threat_id: str) -> dict | None:
@@ -54,7 +75,13 @@ def get_threat_timeline(threat_id: str) -> dict | None:
     threat = threat_repo.get(threat_id)
     if not threat:
         return None
-    return build_list_response(threat.timeline, None, len(threat.timeline))
+    return build_list_response(
+        threat.timeline,
+        None,
+        len(threat.timeline),
+        definition="threat_analysis.schemas_TimelineViewSchema_many_200",
+        strict=True,
+    )
 
 
 def get_fetched_file(threat_id: str) -> tuple[bytes, str] | None:
@@ -75,4 +102,9 @@ def get_threat_notes(threat_id: str) -> dict | None:
     threat = threat_repo.get(threat_id)
     if not threat:
         return None
-    return build_list_response(threat.notes, None, len(threat.notes))
+    return build_list_response(
+        threat.notes,
+        None,
+        len(threat.notes),
+        definition="threats.schemas_ThreatNoteSchema_many_200",
+    )

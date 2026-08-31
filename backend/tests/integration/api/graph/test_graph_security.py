@@ -141,10 +141,15 @@ class TestGraphHunting:
     def test_hunting_returns_schema_and_results(
         self, client: TestClient, graph_admin_headers: dict,
     ) -> None:
-        """Hunting query should return Schema, Results, and Stats."""
+        """Hunting query should return Schema, Results, and Stats.
+
+        `DeviceProcessEvents` is not one of the tables this install holds,
+        and naming a table it does not have is a 400 now rather than three
+        canned rows.
+        """
         resp = client.post(
             "/graph/v1.0/security/runHuntingQuery",
-            json={"Query": "DeviceProcessEvents | take 10"},
+            json={"Query": "DeviceInfo | take 10"},
             headers=graph_admin_headers,
         )
         assert resp.status_code == 200
@@ -155,6 +160,39 @@ class TestGraphHunting:
         assert isinstance(body["Schema"], list)
         assert isinstance(body["Results"], list)
         assert len(body["Results"]) >= 1
+
+    def test_the_qualified_spelling_is_the_same_endpoint(
+        self, client: TestClient, graph_admin_headers: dict,
+    ) -> None:
+        """The SDKs send the namespace-qualified action name.
+
+        The published OpenAPI — which the official Graph SDKs are generated
+        from — carries only `/security/microsoft.graph.security.runHuntingQuery`,
+        while the documented request line is the plain one.  Both reach the
+        same endpoint.
+        """
+        body = {"Query": "DeviceInfo | take 10"}
+        plain = client.post(
+            "/graph/v1.0/security/runHuntingQuery",
+            json=body, headers=graph_admin_headers,
+        )
+        qualified = client.post(
+            "/graph/v1.0/security/microsoft.graph.security.runHuntingQuery",
+            json=body, headers=graph_admin_headers,
+        )
+        assert qualified.status_code == plain.status_code == 200
+        assert qualified.json()["Schema"] == plain.json()["Schema"]
+
+    def test_the_qualified_spelling_is_gated_the_same_way(
+        self, client: TestClient, graph_p1_headers: dict,
+    ) -> None:
+        """A second spelling must not be a way around the licence check."""
+        resp = client.post(
+            "/graph/v1.0/security/microsoft.graph.security.runHuntingQuery",
+            json={"Query": "DeviceInfo | take 10"},
+            headers=graph_p1_headers,
+        )
+        assert resp.status_code == 403
 
     def test_plan1_cannot_hunt(
         self, client: TestClient, graph_p1_headers: dict,
@@ -178,6 +216,7 @@ class TestGraphHunting:
                 "client_id": "graph-mock-smb-client",
                 "client_secret": "graph-mock-smb-secret",
                 "grant_type": "client_credentials",
+        "scope": "https://graph.microsoft.com/.default",
             },
         )
         assert token_resp.status_code == 200
@@ -213,59 +252,23 @@ class TestGraphSecureScores:
         assert "controlScores" in score
 
 
-class TestGraphTiIndicators:
-    """Tests for /graph/v1.0/security/tiIndicators."""
+class TestGraphTiIndicatorsAreGone:
+    """Microsoft removed the threat-intelligence indicator API from v1.0."""
 
-    def test_list_ti_indicators_returns_20(
+    def test_the_three_routes_answer_404(
         self, client: TestClient, graph_admin_headers: dict,
     ) -> None:
-        """Seed data should contain 20 TI indicators (mapped from MDE)."""
-        resp = client.get(
-            "/graph/v1.0/security/tiIndicators",
+        """The name `tiIndicator` appears nowhere in the v1.0 OpenAPI, and
+        beta carries it deprecated with a removal date now passed. mockdr
+        served all three, so a client could build against a path the product
+        answers 404 for."""
+        assert client.get(
+            "/graph/v1.0/security/tiIndicators", headers=graph_admin_headers,
+        ).status_code == 404
+        assert client.post(
+            "/graph/v1.0/security/tiIndicators", headers=graph_admin_headers, json={},
+        ).status_code == 404
+        assert client.request(
+            "DELETE", "/graph/v1.0/security/tiIndicators/any",
             headers=graph_admin_headers,
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert "@odata.context" in body
-        assert len(body["value"]) == 20
-
-    def test_create_ti_indicator(
-        self, client: TestClient, graph_admin_headers: dict,
-    ) -> None:
-        """POST /v1.0/security/tiIndicators should create a new indicator."""
-        resp = client.post(
-            "/graph/v1.0/security/tiIndicators",
-            json={
-                "action": "block",
-                "description": "Test indicator",
-                "indicatorValue": "evil.example.com",
-                "indicatorType": "domainName",
-                "targetProduct": "Microsoft Defender ATP",
-                "threatType": "Malware",
-                "tlpLevel": "amber",
-            },
-            headers=graph_admin_headers,
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["action"] == "block"
-        assert body["indicatorValue"] == "evil.example.com"
-        assert "id" in body
-
-    def test_delete_ti_indicator(
-        self, client: TestClient, graph_admin_headers: dict,
-    ) -> None:
-        """DELETE /v1.0/security/tiIndicators/{id} should return 204."""
-        # Get an existing indicator
-        list_resp = client.get(
-            "/graph/v1.0/security/tiIndicators",
-            params={"$top": 1},
-            headers=graph_admin_headers,
-        )
-        indicator_id = list_resp.json()["value"][0]["id"]
-
-        resp = client.delete(
-            f"/graph/v1.0/security/tiIndicators/{indicator_id}",
-            headers=graph_admin_headers,
-        )
-        assert resp.status_code == 204
+        ).status_code == 404

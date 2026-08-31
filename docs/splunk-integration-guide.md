@@ -35,9 +35,9 @@ MockDR includes a full-fidelity Splunk Enterprise REST API mock that runs on the
 |-------|-------------|-------------|
 | `sentinelone` | SentinelOne events | `sentinelone:channel:threats`, `sentinelone:channel:agents`, `sentinelone:channel:activities` |
 | `crowdstrike` | CrowdStrike events | `CrowdStrike:Event:Streams:JSON` |
-| `msdefender` | Microsoft Defender events | `ms:defender:endpoint:alerts`, `ms:defender:endpoint:machines` |
+| `msdefender` | Microsoft Defender events | `ms:defender:atp:alerts`, `ms:defender:machines` |
 | `elastic_security` | Elastic Security events | `elastic:security:alerts`, `elastic:security:endpoints` |
-| `cortex_xdr` | Cortex XDR events | `pan:xdr:incidents`, `pan:xdr:alerts`, `pan:xdr:endpoints` |
+| `cortex_xdr` | Cortex XDR events | `pan:xdr:incident`, `pan:xdr:alert`, `pan:xdr:endpoint` |
 | `notable` | ES notable events | `stash` |
 | `main` | Default index | (any) |
 
@@ -55,22 +55,60 @@ To connect XSOAR SplunkPy to MockDR:
 
 ## Supported SPL
 
-The mock SPL parser supports the following patterns:
+Commands run in the order they are written, so `| head 1 | sort _time` and
+`| sort _time | head 1` differ the way they do in Splunk. A command the mock
+does not implement is refused the way splunkd refuses an unknown one, rather
+than being ignored.
 
 ```spl
 search index=<index> sourcetype=<sourcetype> <field>=<value>
-| where <field>=<value>
-| head <N>
-| tail <N>
-| table <field1> <field2> ...
-| stats count by <field>
-| sort [-]<field>
-| rename <old> as <new>
-| eval <field>=<expr>
+| makeresults [count=<n>] [annotate=<bool>]
+| makeresults format=csv|json data="<inline rows>"
+| search <expr>            | where <expr>
+| eval <field>=<expr>      | fields [+|-] <field> ...
+| table <field|pattern> ...  | rename <old> as <new>
+| head <N>                 | tail <N>
+| sort [-]<field>, ...     | dedup <field> ...
+| stats <func>(<field>) [as <name>] [by <field>]
+| streamstats <func>(<field>) [as <name>] [by <field>]
+      [window=<n>] [current=<bool>] [reset_on_change=<bool>]
+      [reset_before="<expr>"] [reset_after="<expr>"] [time_window=<span>]
+| timechart span=<span> <func>(<field>) [by <field>]
+| top [<N>] <field>        | rare [<N>] <field>
+| eventstats <func>(<field>) [as <name>] [by <field>]
+| bin|bucket <field> [span=<n>[unit]] [bins=<n>] [minspan=<n>] [as <name>]
+| mvexpand <field> [limit=<n>]      | filldown [<field> ...]
+| spath [input=<field>] [output=<name>] [path=<path>]
+| convert [timeformat=<fmt>] <type>(<field>) [as <name>]
+      types: num, auto, none, rmunit, rmcomma, dur2sec, ctime, mktime, memk
+| rex field=<field> "<regex>"   | regex <field>="<regex>"
+| fillnull [value=<v>] [<field> ...]
 `notable`   (macro → search index=notable)
 ```
 
 Time modifiers: `earliest=-24h`, `latest=now`, `earliest=-7d@d`
+
+### eval functions
+
+Around fifty, measured one by one against Splunk 10.4.2: the multivalue
+family (`split`, `mvindex`, `mvjoin`, `mvfilter`, `mvmap`, …), text
+(`upper`, `substr`, `replace`, `printf`, `md5`, `sha256`, …), maths
+(`round`, `pow`, `sqrt`, `log`, …), time (`strftime`, `strptime`,
+`relative_time`), JSON (`spath`, `json_extract`, `json_object`, …),
+`cidrmatch`, and the conditionals (`if`, `case`, `coalesce`, `validate`).
+
+The strictness is measured too, because a client keys on it:
+
+* Argument *types* are checked. `len(123)`, `upper(1)` and `md5(1)` are
+  "The arguments to the '<name>' function are invalid" — not answers.
+* Types the expression can be seen to have are checked before the search
+  runs: `"1"+1` is refused, where `field+1` waits for the row and yields
+  null if the value is not a number.
+* `null()` is a typed null, and not the same thing as a field the row does
+  not have: `upper(null())` is an argument error, `upper(nosuchfield)` is
+  null and leaves the field unassigned.
+* A field cannot be assigned a boolean — `eval v=1==1` is refused with
+  splunkd's own suggestion to use `if()`.
 
 ## Notable Event Status Values
 
@@ -86,9 +124,15 @@ Time modifiers: `earliest=-24h`, `latest=now`, `earliest=-7d@d`
 
 ### Login
 ```bash
-curl -X POST http://localhost:8001/splunk/services/auth/login \
-  -d "username=admin&password=mockdr-admin&output_mode=json"
+curl -X POST "http://localhost:8001/splunk/services/auth/login?output_mode=json" \
+  -d "username=admin&password=mockdr-admin"
 ```
+
+Responses are Atom XML by default, as splunkd's are; `output_mode=json` switches
+to JSON, and the Splunk SDKs set it on every request. mockdr reads
+`output_mode` from the query string only — real splunkd also accepts it as a
+POST parameter — so pass it in the URL. HEC (`/services/collector`) always
+answers JSON and ignores the parameter, matching the real service.
 
 ### Search
 ```bash
@@ -119,7 +163,15 @@ curl -X POST http://localhost:8001/splunk/services/notable_update \
   -d '{"ruleUIDs": ["event-id"], "status": "2", "comment": "Investigating"}'
 ```
 
-### Server Info (Health Check)
+### Server Info
 ```bash
-curl http://localhost:8001/splunk/services/server/info?output_mode=json
+curl -u admin:mockdr-admin "http://localhost:8001/splunk/services/server/info?output_mode=json"
+```
+
+`server/info` requires authentication, as it does on splunkd.
+
+### Health Check
+The unauthenticated health endpoint is HEC's, as on a real Splunk:
+```bash
+curl http://localhost:8001/splunk/services/collector/health
 ```

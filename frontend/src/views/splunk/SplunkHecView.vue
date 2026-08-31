@@ -59,7 +59,7 @@ onMounted(fetchTokens)
         <p class="text-s1-muted text-sm">HEC token management and event submission</p>
       </div>
       <div class="flex items-center gap-3">
-        <span class="text-xs px-2 py-1 rounded" :class="healthStatus === 'HEC is healthy' ? 'bg-green-500/15 text-green-400' : 'bg-yellow-500/15 text-yellow-400'">
+        <span class="text-xs px-2 py-1 rounded-sm" :class="healthStatus === 'HEC is healthy' ? 'bg-green-500/15 text-green-400' : 'bg-yellow-500/15 text-yellow-400'">
           {{ healthStatus }}
         </span>
         <button @click="fetchTokens()" class="btn-ghost flex items-center gap-2">
@@ -81,11 +81,11 @@ onMounted(fetchTokens)
         <table class="w-full text-sm">
           <thead>
             <tr class="border-b border-s1-border">
-              <th class="px-4 py-3 text-left text-xs font-medium text-s1-muted uppercase">Name</th>
-              <th class="px-4 py-3 text-left text-xs font-medium text-s1-muted uppercase">Token</th>
-              <th class="px-4 py-3 text-left text-xs font-medium text-s1-muted uppercase">Index</th>
-              <th class="px-4 py-3 text-left text-xs font-medium text-s1-muted uppercase">Sourcetype</th>
-              <th class="px-4 py-3 text-left text-xs font-medium text-s1-muted uppercase">Status</th>
+              <th scope="col" class="px-4 py-3 text-left text-xs font-medium text-s1-muted uppercase">Name</th>
+              <th scope="col" class="px-4 py-3 text-left text-xs font-medium text-s1-muted uppercase">Token</th>
+              <th scope="col" class="px-4 py-3 text-left text-xs font-medium text-s1-muted uppercase">Index</th>
+              <th scope="col" class="px-4 py-3 text-left text-xs font-medium text-s1-muted uppercase">Sourcetype</th>
+              <th scope="col" class="px-4 py-3 text-left text-xs font-medium text-s1-muted uppercase">Status</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-s1-border">
@@ -112,7 +112,7 @@ onMounted(fetchTokens)
       <div class="grid grid-cols-2 gap-4">
         <div>
           <label class="block text-xs text-s1-muted mb-1">Token</label>
-          <select v-model="testToken" class="w-full bg-s1-input border border-s1-border rounded-lg px-3 py-2 text-sm text-s1-text">
+          <select v-model="testToken" class="w-full bg-s1-input border border-s1-border rounded-lg px-3 py-2 text-sm text-s1-text" aria-label="Test token">
             <option value="">Select token...</option>
             <option v-for="t in tokens" :key="t.name" :value="t.content.token">
               {{ t.name }} ({{ t.content.index }})
@@ -120,12 +120,12 @@ onMounted(fetchTokens)
           </select>
         </div>
         <div>
-          <label class="block text-xs text-s1-muted mb-1">Event JSON</label>
-          <input v-model="testEvent" class="w-full bg-s1-input border border-s1-border rounded-lg px-3 py-2 text-sm text-s1-text font-mono" />
+          <label for="hec-event" class="block text-xs text-s1-muted mb-1">Event JSON</label>
+          <input id="hec-event" v-model="testEvent" class="w-full bg-s1-input border border-s1-border rounded-lg px-3 py-2 text-sm text-s1-text font-mono" />
         </div>
       </div>
       <div class="flex items-center gap-3">
-        <button @click="submitTestEvent" class="px-4 py-2 bg-yellow-600 hover:bg-yellow-700 text-white rounded-lg text-sm flex items-center gap-2">
+        <button @click="submitTestEvent" class="px-4 py-2 bg-yellow-700 hover:bg-yellow-800 text-white rounded-lg text-sm flex items-center gap-2">
           <Send class="w-3.5 h-3.5" /> Submit
         </button>
         <span v-if="submitResult" class="text-sm text-s1-muted">{{ submitResult }}</span>

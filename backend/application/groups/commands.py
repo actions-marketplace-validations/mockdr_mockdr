@@ -5,8 +5,8 @@ POST   /groups                  → create_group
 PUT    /groups/{id}             → update_group
 PUT    /groups/{id}/move-agents → move_agents_to_group
 """
+
 import uuid
-from dataclasses import asdict
 
 from domain.group import Group
 from repository.group_repo import group_repo
@@ -14,6 +14,7 @@ from repository.site_repo import site_repo
 from utils.dt import utc_now
 from utils.id_gen import new_id
 from utils.internal_fields import GROUP_INTERNAL_FIELDS
+from utils.serde import record_dict
 from utils.strip import strip_fields
 
 
@@ -43,8 +44,11 @@ def create_group(data: dict) -> dict:
         createdAt=now,
         updatedAt=now,
         totalAgents=0,
-        isDefault=False,
-        rank=None,
+        # Both are documented on the create body and were hard-coded here, so
+        # a client asking for a ranked or default group was answered 200 and
+        # got neither.
+        isDefault=bool(data.get("isDefault", False)),
+        rank=data.get("rank"),
         inherits=bool(data.get("inherits", True)),
         description=data.get("description"),
         filterId=data.get("filterId"),
@@ -58,7 +62,7 @@ def create_group(data: dict) -> dict:
         accountName=account_name,
     )
     group_repo.save(group)
-    return {"data": strip_fields(asdict(group), GROUP_INTERNAL_FIELDS)}
+    return {"data": strip_fields(record_dict(group), GROUP_INTERNAL_FIELDS)}
 
 
 def delete_group(group_id: str) -> dict | None:
@@ -146,10 +150,13 @@ def update_group(group_id: str, data: dict) -> dict | None:
     if not group:
         return None
 
-    updatable = ("name", "description", "type", "inherits", "filterId")
+    # `rank` and `isDefault` are documented on this body and the record has
+    # both; leaving them out meant a re-ranked group answered 200 and stayed
+    # where it was.
+    updatable = ("name", "description", "type", "inherits", "filterId", "rank", "isDefault")
     for field in updatable:
         if field in data:
             setattr(group, field, data[field])
     group.updatedAt = utc_now()
     group_repo.save(group)
-    return {"data": strip_fields(asdict(group), GROUP_INTERNAL_FIELDS)}
+    return {"data": strip_fields(record_dict(group), GROUP_INTERNAL_FIELDS)}

@@ -1,16 +1,18 @@
 """Read-side handlers for Microsoft Graph Security API."""
 from __future__ import annotations
 
-from dataclasses import asdict
-
-from domain.graph.ti_indicator import GraphTiIndicator
+from application.mde_advanced_hunting.queries import run_query as run_hunt
 from repository.graph.secure_score_repo import graph_secure_score_repo
 from repository.graph.security_alert_repo import graph_security_alert_repo
 from repository.graph.security_incident_repo import graph_security_incident_repo
-from repository.graph.ti_indicator_repo import graph_ti_indicator_repo
-from utils.dt import utc_now
-from utils.graph_odata import apply_graph_filter
+from utils.graph_odata import (
+    apply_graph_filter,
+    apply_odata_orderby,
+    apply_odata_select,
+)
 from utils.graph_response import build_graph_list_response
+from utils.serde import record_dict
+from utils.vendor_enums import graph_enum_order
 
 # ── Alerts v2 ─────────────────────────────────────────────────────────────────
 
@@ -33,13 +35,17 @@ def list_alerts_v2(
     Returns:
         OData list response dict.
     """
-    records = [asdict(a) for a in graph_security_alert_repo.list_all()]
+    records = [record_dict(a) for a in graph_security_alert_repo.list_all()]
 
     if filter_str:
         records = apply_graph_filter(records, filter_str)
+    # `$orderby` and `$select` were taken and dropped: a client that asked for
+    # newest-first got insertion order, and one that asked for two fields got
+    # the whole alert — believing both times that the query had been applied.
+    records = apply_odata_orderby(records, orderby, graph_enum_order())
 
     total = len(records)
-    page = records[skip : skip + top]
+    page = apply_odata_select(records[skip : skip + top], select)
     next_link = (
         f"https://graph.microsoft.com/v1.0/security/alerts_v2?$skip={skip + top}"
         if skip + top < total
@@ -64,7 +70,7 @@ def get_alert_v2(alert_id: str) -> dict | None:
     alert = graph_security_alert_repo.get(alert_id)
     if alert is None:
         return None
-    return asdict(alert)
+    return record_dict(alert)
 
 
 def update_alert_v2(alert_id: str, body: dict) -> dict | None:
@@ -87,7 +93,7 @@ def update_alert_v2(alert_id: str, body: dict) -> dict | None:
             setattr(alert, field_name, body[field_name])
 
     graph_security_alert_repo.save(alert)
-    return asdict(alert)
+    return record_dict(alert)
 
 
 # ── Incidents ─────────────────────────────────────────────────────────────────
@@ -113,18 +119,20 @@ def list_incidents(
     Returns:
         OData list response dict.
     """
-    records = [asdict(inc) for inc in graph_security_incident_repo.list_all()]
+    records = [record_dict(inc) for inc in graph_security_incident_repo.list_all()]
 
     if filter_str:
         records = apply_graph_filter(records, filter_str)
 
     # Expand alerts if requested
-    if expand and "alerts" in expand:
-        for rec in records:
+    for rec in records:
+        if expand and "alerts" in expand:
             rec["alerts"] = _expand_alerts(rec.get("alert_ids", []))
+        rec.pop("alert_ids", None)
 
+    records = apply_odata_orderby(records, orderby, graph_enum_order())
     total = len(records)
-    page = records[skip : skip + top]
+    page = apply_odata_select(records[skip : skip + top], select)
     next_link = (
         f"https://graph.microsoft.com/v1.0/security/incidents?$skip={skip + top}"
         if skip + top < total
@@ -154,9 +162,10 @@ def get_incident(
     if incident is None:
         return None
 
-    result = asdict(incident)
+    result = record_dict(incident)
     if expand and "alerts" in expand:
         result["alerts"] = _expand_alerts(result.get("alert_ids", []))
+    result.pop("alert_ids", None)
 
     return result
 
@@ -167,97 +176,34 @@ def _expand_alerts(alert_ids: list[str]) -> list[dict]:
     for aid in alert_ids:
         alert = graph_security_alert_repo.get(aid)
         if alert:
-            alerts.append(asdict(alert))
+            alerts.append(record_dict(alert))
     return alerts
 
 
 # ── Advanced Hunting ──────────────────────────────────────────────────────────
 
 def run_hunting_query(body: dict) -> dict:
-    """Execute a hunting query and return canned results.
+    """Execute a hunting query against the seeded hunting tables.
 
-    The real Graph Security Advanced Hunting API accepts a KQL query and
-    returns a schema + results structure.  This mock returns synthetic data
-    regardless of the query content.
+    Graph's advanced hunting is Defender's, and this mount had the
+    implementation Defender's own route was given up: the query accepted and
+    never evaluated, three synthetic rows returned whatever was asked, and
+    device ids in them that this install does not have — so a hunter who
+    followed a result to `managedDevices/{id}` got a 404 for a device the
+    hunt had just reported. It runs the same evaluator over the same tables
+    now, and answers in the envelope this mount already answered in.
 
     Args:
-        body: Request body containing ``Query`` (KQL string).
+        body: Request body containing ``Query`` (a KQL string).
 
     Returns:
-        Hunting query response with ``schema`` and ``results`` arrays.
+        Hunting response with ``Schema``, ``Results`` and ``Stats``.
+
+    Raises:
+        KqlError: If the query cannot be parsed or names an unknown table.
     """
-    _query = body.get("Query", "")  # accepted but not evaluated
-    now = utc_now()
+    return run_hunt(body)
 
-    schema = [
-        {"Name": "Timestamp", "Type": "DateTime"},
-        {"Name": "DeviceId", "Type": "String"},
-        {"Name": "DeviceName", "Type": "String"},
-        {"Name": "ActionType", "Type": "String"},
-        {"Name": "FileName", "Type": "String"},
-        {"Name": "FolderPath", "Type": "String"},
-        {"Name": "SHA256", "Type": "String"},
-        {"Name": "InitiatingProcessFileName", "Type": "String"},
-        {"Name": "InitiatingProcessCommandLine", "Type": "String"},
-        {"Name": "AccountName", "Type": "String"},
-    ]
-
-    results = [
-        {
-            "Timestamp": now,
-            "DeviceId": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-            "DeviceName": "ws-fin-001.acmecorp.internal",
-            "ActionType": "ProcessCreated",
-            "FileName": "powershell.exe",
-            "FolderPath": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0",
-            "SHA256": "de96a6e69944335375dc1ac238336066889d9ffc7d73628ef4fe1b1b160ab32c",
-            "InitiatingProcessFileName": "cmd.exe",
-            "InitiatingProcessCommandLine": "cmd.exe /c powershell.exe -ep bypass",
-            "AccountName": "jsmith",
-        },
-        {
-            "Timestamp": now,
-            "DeviceId": "b2c3d4e5-f6a7-8901-bcde-f12345678901",
-            "DeviceName": "srv-dc-01.acmecorp.internal",
-            "ActionType": "ConnectionSuccess",
-            "FileName": "",
-            "FolderPath": "",
-            "SHA256": "",
-            "InitiatingProcessFileName": "svchost.exe",
-            "InitiatingProcessCommandLine": "svchost.exe -k netsvcs",
-            "AccountName": "SYSTEM",
-        },
-        {
-            "Timestamp": now,
-            "DeviceId": "c3d4e5f6-a7b8-9012-cdef-123456789012",
-            "DeviceName": "ws-hr-042.acmecorp.internal",
-            "ActionType": "FileCreated",
-            "FileName": "suspicious_payload.exe",
-            "FolderPath": "C:\\Users\\ajones\\Downloads",
-            "SHA256": "abc123def456789012345678901234567890123456789012345678901234abcd",
-            "InitiatingProcessFileName": "chrome.exe",
-            "InitiatingProcessCommandLine": "chrome.exe --no-sandbox",
-            "AccountName": "ajones",
-        },
-    ]
-
-    return {
-        "Schema": schema,
-        "Results": results,
-        "Stats": {
-            "ExecutionTime": 0.031,
-            "resource_usage": {
-                "cache": {"memory": {"hits": 0, "misses": 1, "total": 1}},
-                "cpu": {
-                    "user": "00:00:00.0156250",
-                    "kernel": "00:00:00",
-                    "total cpu": "00:00:00.0156250",
-                },
-                "memory": {"peak_per_node": 1048576},
-            },
-            "dataset_statistics": [{"table_row_count": len(results), "table_size": 1024}],
-        },
-    }
 
 
 # ── Secure Scores ─────────────────────────────────────────────────────────────
@@ -275,7 +221,7 @@ def list_secure_scores(
     Returns:
         OData list response dict.
     """
-    records = [asdict(s) for s in graph_secure_score_repo.list_all()]
+    records = [record_dict(s) for s in graph_secure_score_repo.list_all()]
 
     total = len(records)
     page = records[skip : skip + top]
@@ -289,86 +235,3 @@ def list_secure_scores(
         context="https://graph.microsoft.com/v1.0/$metadata#security/secureScores",
         next_link=next_link,
     )
-
-
-# ── TI Indicators ────────────────────────────────────────────────────────────
-
-def list_ti_indicators(
-    filter_str: str | None = None,
-    top: int = 100,
-    skip: int = 0,
-) -> dict:
-    """Return threat intelligence indicators with OData query support.
-
-    Args:
-        filter_str: OData ``$filter`` expression.
-        top:        Page size (``$top``).
-        skip:       Number of records to skip (``$skip``).
-
-    Returns:
-        OData list response dict.
-    """
-    records = [asdict(ti) for ti in graph_ti_indicator_repo.list_all()]
-
-    if filter_str:
-        records = apply_graph_filter(records, filter_str)
-
-    total = len(records)
-    page = records[skip : skip + top]
-    next_link = (
-        f"https://graph.microsoft.com/v1.0/security/tiIndicators?$skip={skip + top}"
-        if skip + top < total
-        else None
-    )
-    return build_graph_list_response(
-        value=page,
-        context="https://graph.microsoft.com/v1.0/$metadata#security/tiIndicators",
-        next_link=next_link,
-    )
-
-
-def create_ti_indicator(body: dict) -> dict:
-    """Create a new TI indicator.
-
-    Args:
-        body: Dict with indicator fields.
-
-    Returns:
-        Created indicator dict.
-    """
-    from infrastructure.seeders.graph.graph_shared import graph_uuid
-
-    indicator_id = graph_uuid()
-    now = utc_now()
-
-    ti = GraphTiIndicator(
-        id=indicator_id,
-        action=body.get("action", "alert"),
-        description=body.get("description", ""),
-        expirationDateTime=body.get("expirationDateTime", ""),
-        targetProduct=body.get("targetProduct", "Microsoft Defender ATP"),
-        threatType=body.get("threatType", "Malware"),
-        tlpLevel=body.get("tlpLevel", "green"),
-        indicatorValue=body.get("indicatorValue", ""),
-        indicatorType=body.get("indicatorType", ""),
-        createdDateTime=now,
-        lastReportedDateTime=now,
-    )
-    graph_ti_indicator_repo.save(ti)
-    return asdict(ti)
-
-
-def delete_ti_indicator(indicator_id: str) -> bool:
-    """Delete a TI indicator by ID.
-
-    Args:
-        indicator_id: The indicator's ``id``.
-
-    Returns:
-        ``True`` if deleted, ``False`` if not found.
-    """
-    existing = graph_ti_indicator_repo.get(indicator_id)
-    if existing is None:
-        return False
-    graph_ti_indicator_repo.delete(indicator_id)
-    return True

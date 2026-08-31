@@ -56,7 +56,8 @@ async function fetchEndpoints(p = 1): Promise<void> {
   loading.value = true
   page.value = p
   try {
-    const res = await esEndpointsApi.list({ page: p, per_page: perPage })
+    // Kibana spells the page size `pageSize` here and counts pages from 0.
+    const res = await esEndpointsApi.list({ page: p - 1, pageSize: perPage })
     endpoints.value = res.data ?? []
     total.value = res.total ?? endpoints.value.length
   } finally {
@@ -122,16 +123,16 @@ onMounted(() => fetchEndpoints())
       <table class="w-full">
         <thead class="border-b border-s1-border">
           <tr>
-            <th class="table-header w-10">
-              <input type="checkbox" :checked="allSelected" @change="toggleAll"
-                class="rounded border-s1-border bg-s1-bg accent-purple-500" />
+            <th scope="col" class="table-header w-10">
+              <input type="checkbox" aria-label="Select all rows" :checked="allSelected" @change="toggleAll"
+                class="rounded-sm border-s1-border bg-s1-bg accent-purple-500" />
             </th>
-            <th class="table-header text-left">Hostname</th>
-            <th class="table-header text-left">OS</th>
-            <th class="table-header text-left">Agent Status</th>
-            <th class="table-header text-left">Isolation</th>
-            <th class="table-header text-left">Agent Version</th>
-            <th class="table-header text-left">Policy</th>
+            <th scope="col" class="table-header text-left">Hostname</th>
+            <th scope="col" class="table-header text-left">OS</th>
+            <th scope="col" class="table-header text-left">Agent Status</th>
+            <th scope="col" class="table-header text-left">Isolation</th>
+            <th scope="col" class="table-header text-left">Agent Version</th>
+            <th scope="col" class="table-header text-left">Policy</th>
           </tr>
         </thead>
         <tbody>
@@ -143,9 +144,9 @@ onMounted(() => fetchEndpoints())
               :class="selected.has(ep.agent_id) ? 'bg-purple-500/5' : ''"
             >
               <td class="table-cell" @click.stop>
-                <input type="checkbox" :checked="selected.has(ep.agent_id)"
+                <input type="checkbox" aria-label="Select row" :checked="selected.has(ep.agent_id)"
                   @change="toggleSelect(ep.agent_id)"
-                  class="rounded border-s1-border bg-s1-bg accent-purple-500" />
+                  class="rounded-sm border-s1-border bg-s1-bg accent-purple-500" />
               </td>
               <td class="table-cell">
                 <div class="font-medium text-s1-text text-sm">{{ ep.hostname }}</div>

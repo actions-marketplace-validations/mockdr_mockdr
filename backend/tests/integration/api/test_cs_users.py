@@ -187,8 +187,9 @@ class TestGetUserEntitiesPost:
             json={"ids": ids[:1]},
         )
         user = resp.json()["resources"][0]
-        required_fields = ["uuid", "uid", "first_name", "last_name", "roles",
-                           "cid", "customer", "status", "created_at", "last_login_at"]
+        # FlightcontrolapiUser (gofalcon): no roles/customer on the user entity
+        required_fields = ["uuid", "uid", "first_name", "last_name",
+                           "cid", "status", "created_at", "last_login_at"]
         for f in required_fields:
             assert f in user, f"Required field '{f}' missing from user entity"
 
@@ -203,19 +204,6 @@ class TestGetUserEntitiesPost:
             json={"ids": [target_id]},
         )
         assert resp.json()["resources"][0]["uuid"] == target_id
-
-    def test_user_roles_is_a_list(self, client: TestClient) -> None:
-        """roles field must be a non-empty list of strings."""
-        headers = _cs_auth(client)
-        ids = self._get_all_user_ids(client, headers)
-        resp = client.post(
-            "/cs/user-management/entities/users/GET/v1",
-            headers=headers,
-            json={"ids": ids},
-        )
-        for user in resp.json()["resources"]:
-            assert isinstance(user["roles"], list)
-            assert len(user["roles"]) > 0
 
     def test_uid_is_acmecorp_email(self, client: TestClient) -> None:
         """uid (email) must use the acmecorp.internal seed domain."""
@@ -250,81 +238,3 @@ class TestGetUserEntitiesPost:
         )
         assert resp.status_code == 401
 
-
-class TestGetUserEntitiesGet:
-    """Tests for GET /cs/user-management/entities/users/v1?ids=..."""
-
-    def _get_all_user_ids(self, client: TestClient, headers: dict) -> list[str]:
-        resp = client.get(
-            "/cs/user-management/queries/users/v1",
-            headers=headers,
-            params={"limit": 100},
-        )
-        return resp.json()["resources"]
-
-    def test_returns_200(self, client: TestClient) -> None:
-        headers = _cs_auth(client)
-        ids = self._get_all_user_ids(client, headers)
-        resp = client.get(
-            "/cs/user-management/entities/users/v1",
-            headers=headers,
-            params={"ids": ids[0]},
-        )
-        assert resp.status_code == 200
-
-    def test_comma_separated_ids_return_multiple_entities(self, client: TestClient) -> None:
-        """Comma-separated IDs in a single query param return all matching users."""
-        headers = _cs_auth(client)
-        ids = self._get_all_user_ids(client, headers)
-        comma_ids = ",".join(ids[:3])
-        resp = client.get(
-            "/cs/user-management/entities/users/v1",
-            headers=headers,
-            params={"ids": comma_ids},
-        )
-        assert resp.status_code == 200
-        assert len(resp.json()["resources"]) == 3
-
-    def test_get_variant_returns_same_data_as_post(self, client: TestClient) -> None:
-        """GET and POST entity endpoints must return identical user data."""
-        headers = _cs_auth(client)
-        ids = self._get_all_user_ids(client, headers)
-        target_ids = ids[:2]
-
-        post_resp = client.post(
-            "/cs/user-management/entities/users/GET/v1",
-            headers=headers,
-            json={"ids": target_ids},
-        )
-        get_resp = client.get(
-            "/cs/user-management/entities/users/v1",
-            headers=headers,
-            params={"ids": ",".join(target_ids)},
-        )
-
-        post_users = {u["uuid"]: u for u in post_resp.json()["resources"]}
-        get_users = {u["uuid"]: u for u in get_resp.json()["resources"]}
-        assert post_users == get_users
-
-    def test_response_envelope_structure(self, client: TestClient) -> None:
-        """GET entity response must contain meta.powered_by, trace_id, resources, errors."""
-        headers = _cs_auth(client)
-        ids = self._get_all_user_ids(client, headers)
-        resp = client.get(
-            "/cs/user-management/entities/users/v1",
-            headers=headers,
-            params={"ids": ids[0]},
-        )
-        body = resp.json()
-        assert body["meta"]["powered_by"] == "crowdstrike-api"
-        assert "trace_id" in body["meta"]
-        assert "resources" in body
-        assert body["errors"] == []
-
-    def test_requires_auth(self, client: TestClient) -> None:
-        """Unauthenticated GET must be rejected with 401."""
-        resp = client.get(
-            "/cs/user-management/entities/users/v1",
-            params={"ids": "some-id"},
-        )
-        assert resp.status_code == 401

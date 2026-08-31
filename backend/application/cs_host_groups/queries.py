@@ -1,8 +1,6 @@
 """CrowdStrike Falcon Host Group query handlers (read-only)."""
 from __future__ import annotations
 
-from dataclasses import asdict
-
 from repository.cs_host_group_repo import cs_host_group_repo
 from repository.cs_host_repo import cs_host_repo
 from utils.cs_fql import apply_fql
@@ -12,6 +10,14 @@ from utils.cs_response import (
     build_cs_id_response,
     build_cs_list_response,
 )
+from utils.internal_fields import CS_HOST_INTERNAL_FIELDS
+from utils.serde import record_dict
+from utils.strip import strip_fields
+
+
+def _public_host(host: object) -> dict:
+    """One host as Falcon serves it: no bookkeeping, and never a hidden one."""
+    return strip_fields(record_dict(host), CS_HOST_INTERNAL_FIELDS)
 
 
 def _parse_sort(sort: str | None) -> tuple[str, bool]:
@@ -48,7 +54,7 @@ def query_host_group_ids(
     Returns:
         CS ID response envelope.
     """
-    records = [asdict(g) for g in cs_host_group_repo.list_all()]
+    records = [record_dict(g) for g in cs_host_group_repo.list_all()]
     if filter_fql:
         records = apply_fql(records, filter_fql)
     field_name, desc = _parse_sort(sort)
@@ -71,7 +77,7 @@ def get_host_group_entities(ids: list[str]) -> dict:
     for group_id in ids:
         group = cs_host_group_repo.get(group_id)
         if group:
-            entities.append(asdict(group))
+            entities.append(record_dict(group))
     return build_cs_entity_response(entities)
 
 
@@ -94,7 +100,7 @@ def list_host_groups(
     Returns:
         CS list response envelope with full entities and pagination.
     """
-    records = [asdict(g) for g in cs_host_group_repo.list_all()]
+    records = [record_dict(g) for g in cs_host_group_repo.list_all()]
     if filter_fql:
         records = apply_fql(records, filter_fql)
     field_name, desc = _parse_sort(sort)
@@ -123,9 +129,44 @@ def list_group_members(
     Returns:
         CS list response envelope with host entities and pagination.
     """
-    all_hosts = [asdict(h) for h in cs_host_repo.list_all()]
+    all_hosts = [_public_host(h) for h in cs_host_repo.list_all()
+                 if not getattr(h, "hidden", False)]
     members = [h for h in all_hosts if group_id in h.get("groups", [])]
     if filter_fql:
         members = apply_fql(members, filter_fql)
     page, total = paginate_cs(members, offset, limit)
     return build_cs_list_response(page, total, offset, limit)
+
+
+def query_group_member_ids(
+    group_id: str,
+    filter_fql: str | None,
+    offset: int,
+    limit: int,
+    sort: str | None,
+) -> dict:
+    """Query the device IDs of a group's members.
+
+    The ``queries`` half of the pair the ``combined`` route already served:
+    Falcon publishes both, and a client that only wants the IDs asks this
+    one. ``MsaQueryResponse`` carries the IDs in ``resources``.
+
+    Args:
+        group_id:   ID of the host group.
+        filter_fql: FQL filter string to further filter group members.
+        offset:     Zero-based pagination offset.
+        limit:      Maximum number of IDs to return.
+        sort:       Sort string (``field.asc`` or ``field.desc``).
+
+    Returns:
+        CS ID response envelope.
+    """
+    all_hosts = [_public_host(h) for h in cs_host_repo.list_all()
+                 if not getattr(h, "hidden", False)]
+    members = [h for h in all_hosts if group_id in h.get("groups", [])]
+    if filter_fql:
+        members = apply_fql(members, filter_fql)
+    field_name, desc = _parse_sort(sort)
+    members.sort(key=lambda r: r.get(field_name, ""), reverse=desc)
+    page, total = paginate_cs(members, offset, limit)
+    return build_cs_id_response([h["device_id"] for h in page], total, offset, limit)

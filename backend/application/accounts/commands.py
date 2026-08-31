@@ -3,12 +3,12 @@
 POST /accounts      → create_account
 PUT  /accounts/{id} → update_account
 """
-from dataclasses import asdict
 
 from domain.account import Account
 from repository.account_repo import account_repo
 from utils.dt import utc_now
 from utils.id_gen import new_id
+from utils.serde import record_dict
 
 
 def create_account(data: dict) -> dict:
@@ -36,33 +36,41 @@ def create_account(data: dict) -> dict:
         accountType=data.get("accountType", "Trial"),
         isDefault=False,
         expiration=data.get("expiration"),
+        # The rest of what `POST /accounts` documents and this record holds.
+        # They were left out, so a create naming a billing mode was answered
+        # 200 with the swagger's example instead.
+        billingMode=data.get("billingMode", "subscription"),
+        usageType=data.get("usageType", "customer"),
+        externalId=data.get("externalId", ""),
+        salesforceId=data.get("salesforceId", ""),
+        unlimitedExpiration=bool(data.get("unlimitedExpiration", False)),
+        makeSocDefaultUi=bool(data.get("makeSocDefaultUi", False)),
     )
     account_repo.save(account)
-    return {"data": asdict(account)}
+    return {"data": record_dict(account)}
 
 
-def increment_site_count(account_id: str) -> None:
-    """Increment the numberOfSites counter on an account.
+def resync_account_totals(account_id: str) -> None:
+    """Recompute what an account says about its sites, from the sites.
 
-    Args:
-        account_id: The account's unique identifier.
-    """
-    account = account_repo.get(account_id)
-    if account:
-        account.numberOfSites = (account.numberOfSites or 0) + 1
-        account_repo.save(account)
-
-
-def decrement_site_count(account_id: str) -> None:
-    """Decrement the numberOfSites counter on an account.
+    `numberOfSites` was kept by an increment beside a decrement, which is one
+    call site away from drifting; `totalLicenses` — "the total number of
+    licenses on all Surfaces for all Bundles" — was kept by nothing at all, so
+    adding a fourth site of ten licences left the account still answering the
+    1500 the first three hold. Counting is cheap here and cannot come apart.
 
     Args:
         account_id: The account's unique identifier.
     """
+    from repository.site_repo import site_repo  # noqa: PLC0415 - avoids a cycle
+
     account = account_repo.get(account_id)
-    if account:
-        account.numberOfSites = max(0, (account.numberOfSites or 0) - 1)
-        account_repo.save(account)
+    if not account:
+        return
+    sites = [s for s in site_repo.list_all() if s.accountId == account_id]
+    account.numberOfSites = len(sites)
+    account.totalLicenses = sum(int(s.totalLicenses or 0) for s in sites)
+    account_repo.save(account)
 
 
 def update_account(account_id: str, data: dict) -> dict | None:
@@ -80,10 +88,15 @@ def update_account(account_id: str, data: dict) -> dict | None:
     if not account:
         return None
 
-    updatable = ("name", "accountType", "expiration", "state")
+    # Every member the swagger documents on this body that the record can
+    # hold. `billingMode` and `usageType` were left out, so a change to
+    # either was answered 200 and dropped. `state` is not documented here
+    # and is kept: this mock's own expire/reactivate routes move it.
+    updatable = ("name", "accountType", "expiration", "state", "billingMode", "usageType",
+                 "externalId", "salesforceId", "unlimitedExpiration", "makeSocDefaultUi")
     for field in updatable:
         if field in data:
             setattr(account, field, data[field])
     account.updatedAt = utc_now()
     account_repo.save(account)
-    return {"data": asdict(account)}
+    return {"data": record_dict(account)}

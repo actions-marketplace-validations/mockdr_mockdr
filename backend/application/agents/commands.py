@@ -2,10 +2,13 @@ import io
 import json
 import uuid as _uuid
 import zipfile
-from dataclasses import asdict
 from typing import cast
 
+from application import bridge
+from application.agents.queries import FILTER_SPECS as AGENT_FILTER_SPECS
+from application.documented_filters import DOCUMENTED_FILTERS
 from application.webhooks import commands as webhook_commands
+from domain.tag import Tag
 from domain.webhook import AGENT_OFFLINE
 from repository.activity_repo import activity_repo
 from repository.agent_repo import agent_repo
@@ -14,27 +17,111 @@ from repository.site_repo import site_repo
 from repository.store import store
 from repository.tag_repo import tag_repo
 from utils.dt import utc_now
+from utils.filtering import apply_filters
+from utils.serde import record_dict
+
+
+class UnscopedActionError(ValueError):
+    """Raised when an agent action carries no filter that selects anything.
+
+    SentinelOne requires one of ``ids``, ``groupIds`` or ``filterId`` on every
+    ``/agents/actions/*`` body. Treating an absent filter as "everything" turned
+    a scoped request into a fleet-wide one, so an unscoped call is refused.
+    """
+
+
+def _tag_by_key() -> dict[str, Tag]:
+    """The tag definitions keyed by their ``key``, built once per call site.
+
+    Looking a definition up by key used to scan the whole tag collection,
+    inside the loop over an agent's tags, inside the loop over the agents a
+    bulk action names: a thousand agents scanned it a thousand times.
+    """
+    return {t.key: t for t in tag_repo.list_all()}
 
 
 def _resolve_ids(body: dict) -> list[str]:
-    """Extract agent IDs from body: supports {filter: {ids: [...]}} or {ids: [...]}."""
-    if body.get("filter") and body["filter"].get("ids"):
-        return cast(list[str], body["filter"]["ids"])
+    """Resolve an action body's filter to the agent IDs it selects.
+
+    The whole documented filter is honoured, not just ``ids``: a body scoped by
+    ``groupIds`` or ``osTypes`` previously matched nothing here and fell through
+    to *every* agent, so an action aimed at one group ran against the fleet and
+    reported success.
+
+    Args:
+        body: Request body carrying ``filter`` (or a bare ``ids`` list).
+
+    Returns:
+        IDs of the agents the filter selects.
+
+    Raises:
+        UnscopedActionError: If the body names no filter at all.
+    """
     if body.get("ids"):
         return cast(list[str], body["ids"])
-    # If no IDs specified, apply to all non-decommissioned agents
-    return [a.id for a in agent_repo.list_all() if not a.isDecommissioned]
+
+    raw_filter = body.get("filter") or {}
+    if not raw_filter:
+        msg = (
+            "A filter is required. Supply at least one of: "
+            "ids, groupIds, siteIds, accountIds."
+        )
+        raise UnscopedActionError(msg)
+
+    if raw_filter.get("ids"):
+        return cast(list[str], raw_filter["ids"])
+
+    # Everything else goes through the same filter engine the list endpoint
+    # uses, so an action selects exactly what a GET with those params returns
+    # — the documented specs as well as the hand-written ones, because the
+    # seventeen hand-written ones alone were not the set the GET applies.
+    specs = [*AGENT_FILTER_SPECS, *DOCUMENTED_FILTERS.get("/agents", [])]
+    params = {k: v for k, v in raw_filter.items() if v is not None}
+
+    # A member this mock cannot apply is refused, not ignored. `apply_filters`
+    # answers with every record when nothing matches a spec, so an action
+    # scoped by a filter the mock does not know — a typo, or a parameter the
+    # vendor documents and this does not — selected the whole fleet and did
+    # its work on all of it. `approve-uninstall` scoped to sixteen servers
+    # uninstalled all sixty and answered `{"affected": 60}`.
+    known = {spec.param for spec in specs} | {"ids"}
+    unknown = sorted(set(params) - known)
+    if unknown:
+        msg = (
+            f"The filter names {'members' if len(unknown) > 1 else 'a member'} "
+            f"this endpoint cannot select on: {', '.join(unknown)}."
+        )
+        raise UnscopedActionError(msg)
+
+    records = [record_dict(a) for a in agent_repo.list_all()]
+    matched = apply_filters(records, params, specs)
+    return [str(r["id"]) for r in matched]
 
 
-_KNOWN_ACTIONS = frozenset({
+#: Actions the swagger documents that leave no mark on the agent record —
+#: a shell session, a passphrase reset, a broadcast. S1 answers them the
+#: same way it answers the rest, with a count and an activity, and so does
+#: this: the client's next read has nothing new to find either way.
+_ACTIVITY_ONLY_ACTIONS = frozenset({
+    "restart-services", "fetch-logs", "broadcast", "restart-machine",
+    "set-external-id", "fetch-installed-apps", "fetch-firewall-rules",
+    "reset-local-config", "move-to-console",
+    "set-config", "start-remote-shell", "can-start-remote-shell",
+    "terminate-remote-shell", "clear-remote-shell-session", "firewall-logging",
+    "local-upgrade-authorization", "reset-passphrase", "capability",
+    "approve-stateless-upgrade",
+})
+
+KNOWN_ACTIONS = frozenset({
     "connect", "disconnect", "initiate-scan", "abort-scan", "shutdown",
     "enable-agent", "disable-agent", "uninstall", "decommission",
     "mark-up-to-date", "randomize-uuid", "move-to-site", "move-to-group",
     "manage-tags",
-    "restart-services", "fetch-logs", "broadcast", "restart-machine",
-    "set-external-id", "fetch-installed-apps", "fetch-firewall-rules",
-    "reset-local-config", "move-to-console",
-})
+    # Documented on `/agents/actions/<name>` and answered 400 here until now,
+    # so a client could not run half the actions its own console offers.
+    "approve-uninstall", "reject-uninstall", "update-software",
+    "ranger-enable", "ranger-disable", "start-profiling", "stop-profiling",
+}) | _ACTIVITY_ONLY_ACTIONS
 
 
 def execute_action(action: str, body: dict, actor_user_id: str | None = None) -> dict:
@@ -51,7 +138,7 @@ def execute_action(action: str, body: dict, actor_user_id: str | None = None) ->
     Raises:
         ValueError: If the action name is not recognised.
     """
-    if action not in _KNOWN_ACTIONS:
+    if action not in KNOWN_ACTIONS:
         raise ValueError(f"Unknown agent action: {action!r}")
 
     ids = _resolve_ids(body)
@@ -87,8 +174,26 @@ def execute_action(action: str, body: dict, actor_user_id: str | None = None) ->
         elif action == "decommission":
             agent.isDecommissioned = True
             agent.isActive = False
-        elif action == "mark-up-to-date":
+        elif action in ("mark-up-to-date", "update-software"):
+            # "Update the Agent version on endpoints that match the filter":
+            # what a client reads afterwards is an agent that is up to date.
             agent.isUpToDate = True
+        elif action == "approve-uninstall":
+            # The request the endpoint's user raised is granted, so the agent
+            # is no longer waiting on the console — it uninstalls.
+            agent.isPendingUninstall = False
+            agent.isUninstalled = True
+            agent.isActive = False
+        elif action == "reject-uninstall":
+            agent.isPendingUninstall = False
+        elif action == "ranger-enable":
+            agent.rangerStatus = "Enabled"
+        elif action == "ranger-disable":
+            agent.rangerStatus = "Disabled"
+        elif action == "start-profiling":
+            agent.remoteProfilingState = "enabled"
+        elif action == "stop-profiling":
+            agent.remoteProfilingState = "disabled"
         elif action == "randomize-uuid":
             agent.uuid = str(_uuid.uuid4())
         elif action == "move-to-site":
@@ -152,11 +257,11 @@ def execute_action(action: str, body: dict, actor_user_id: str | None = None) ->
                 existing_keys = {t.get("key") for t in current}
                 for key in tags_to_add:
                     if key not in existing_keys:
-                        # Look up tag definition by key for a real ID
-                        matched = next(
-                            (td for td in tag_repo.list_all() if td.key == key),
-                            None,
-                        )
+                        # By key, from an index built once: the definition was
+                        # looked up with a full scan of the tag collection, per
+                        # tag, per agent — a bulk action over a thousand agents
+                        # scanned it a thousand times over.
+                        matched = _tag_by_key().get(key)
                         current.append({
                             "id": matched.id if matched else str(_uuid.uuid4()),
                             "key": key,
@@ -169,14 +274,14 @@ def execute_action(action: str, body: dict, actor_user_id: str | None = None) ->
             updated = dict(agent.tags) if agent.tags else {}
             updated["sentinelone"] = current
             agent.tags = updated
-        elif action in (
-            "restart-services", "fetch-logs", "broadcast", "restart-machine",
-            "set-external-id", "fetch-installed-apps", "fetch-firewall-rules",
-            "reset-local-config", "move-to-console",
-        ):
-            pass  # no-op; log activity only
+        elif action in _ACTIVITY_ONLY_ACTIONS:
+            pass  # nothing on the record changes; the activity is the answer
 
         agent_repo.save(agent)
+        # The SIEM mounts learn what this action did (ADR-009): the Splunk
+        # view of the agent used to keep answering the state it was seeded
+        # with, however many actions a client had run against it.
+        bridge.agent_changed(agent)
         activity_repo.create(
             activity_type=52 if action == "disconnect" else 53,
             description=f"Agent action '{action}' executed",
@@ -185,7 +290,7 @@ def execute_action(action: str, body: dict, actor_user_id: str | None = None) ->
             site_id=agent.siteId,
         )
         if action == "disconnect":
-            webhook_commands.fire_event(AGENT_OFFLINE, asdict(agent))
+            webhook_commands.fire_event(AGENT_OFFLINE, record_dict(agent))
         affected += 1
 
     return {"data": {"affected": affected}}

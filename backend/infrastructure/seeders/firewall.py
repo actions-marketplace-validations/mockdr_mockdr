@@ -4,9 +4,23 @@ import random
 from faker import Faker
 
 from domain.firewall_rule import FirewallRule
-from infrastructure.seeders._shared import rand_ago
+from infrastructure.safe_net import doc_ipv4
+from infrastructure.seeders._shared import rand_after, rand_ago
 from repository.firewall_repo import firewall_repo
 from utils.id_gen import new_id
+
+#: Tags a firewall rule is scoped by, when it is scoped by one.
+_TAG_NAMES: list[str] = ["Servers", "Workstations", "Contractors", "Executives"]
+
+
+def _a_tag_id(index: int) -> str:
+    """A tag id for every other rule, so both states are always seeded."""
+    from repository.store import store  # noqa: PLC0415 - avoids a cycle
+
+    if index % 2:
+        return ""
+    tags = list(store.get_all("tags"))
+    return str(getattr(tags[index % len(tags)], "id", "")) if tags else ""
 
 
 def seed_firewall_rules(
@@ -39,16 +53,18 @@ def seed_firewall_rules(
             protocol=random.choice(["TCP", "UDP", "ICMP", None]),
             osType=fw_os,
             osTypes=[fw_os],
-            createdAt=rand_ago(90),
-            updatedAt=rand_ago(30),
+            createdAt=(created := rand_ago(90)),
+            updatedAt=rand_after(created),
             order=i + 1,
             ruleCategory="firewall",
             scope="site",
             scopeId=fw_site_id,
             editable=True,
             tag=fake.sentence(nb_words=4),
-            tagIds=[],
-            tagNames=[],
+            # A rule scoped by tag names the tags. Both were empty on every
+            # rule, so the two documented filters over them matched none.
+            tagIds=[tag_id] if (tag_id := _a_tag_id(i)) else [],
+            tagNames=[_TAG_NAMES[i % len(_TAG_NAMES)]] if tag_id else [],
             tags=[],
             creator="Admin User",
             creatorId=admin_user_id,
@@ -63,7 +79,7 @@ def seed_firewall_rules(
             localHost={"type": "any", "values": []},
             remoteHost={"type": "any", "values": []},
             remoteHosts=(
-                [{"type": "addresses", "values": [fake.ipv4_public()]}]
+                [{"type": "addresses", "values": [doc_ipv4()]}]
                 if has_remote_ip else [{"type": "any", "values": []}]
             ),
             application={"type": "any", "values": []},

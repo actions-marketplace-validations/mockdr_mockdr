@@ -1,12 +1,15 @@
 import json
-from dataclasses import asdict
 
+from application.documented_filters import DOCUMENTED_FILTERS
 from infrastructure.process_gen import generate_processes_for_agent
 from repository.agent_repo import agent_repo
 from repository.store import store
-from utils.filtering import FilterSpec, apply_filters
+from utils.filtering import FilterSpec, apply_filters, apply_query_options
 from utils.internal_fields import AGENT_INTERNAL_FIELDS
-from utils.pagination import AGENT_CURSOR, build_list_response, build_single_response, paginate
+from utils.nested import get_nested
+from utils.pagination import AGENT_CURSOR, build_list_response, paginate
+from utils.s1_fixtures import restrict_item
+from utils.serde import record_dict
 from utils.strip import strip_fields
 
 FILTER_SPECS = [
@@ -18,7 +21,7 @@ FILTER_SPECS = [
     FilterSpec("networkStatuses", "networkStatus", "in"),
     FilterSpec("isActive", "isActive", "bool"),
     FilterSpec("isDecommissioned", "isDecommissioned", "bool"),
-    FilterSpec("infected", "infected", "bool"),
+    FilterSpec("infected", "infected", "bool", kind="boolean"),
     FilterSpec("isPendingUninstall", "isPendingUninstall", "bool"),
     FilterSpec("isUpToDate", "isUpToDate", "bool"),
     FilterSpec("computerName", "computerName", "contains"),
@@ -30,8 +33,8 @@ FILTER_SPECS = [
 ]
 
 
-def _apply_tag_filters(records: list[dict], params: dict) -> list[dict]:
-    """Apply hasTags and tagsData post-filters to agent records."""
+def _apply_tag_filters(records: list, params: dict) -> list:
+    """Apply hasTags and tagsData post-filters to agent records (dicts or records)."""
     has_tags = params.pop("hasTags", None)
     tags_data_raw = params.pop("tagsData", None)
 
@@ -39,14 +42,13 @@ def _apply_tag_filters(records: list[dict], params: dict) -> list[dict]:
         want = str(has_tags).lower() in ("true", "1", "yes")
         records = [
             r for r in records
-            if bool((r.get("tags") or {}).get("sentinelone", [])) == want
+            if bool((get_nested(r, "tags") or {}).get("sentinelone", [])) == want
         ]
 
     if tags_data_raw:
         try:
             tag_filter = (
-                json.loads(tags_data_raw) if isinstance(tags_data_raw, str)
-                else tags_data_raw
+                json.loads(tags_data_raw) if isinstance(tags_data_raw, str) else tags_data_raw
             )
         except (json.JSONDecodeError, TypeError):
             tag_filter = {}
@@ -57,7 +59,7 @@ def _apply_tag_filters(records: list[dict], params: dict) -> list[dict]:
             tag_key = key_expr.removesuffix("__nin")
             filtered = []
             for r in records:
-                s1_tags = (r.get("tags") or {}).get("sentinelone", [])
+                s1_tags = (get_nested(r, "tags") or {}).get("sentinelone", [])
                 agent_vals = {t["value"] for t in s1_tags if t.get("key") == tag_key}
                 has_match = bool(agent_vals & set(values))
                 if negate:
@@ -72,71 +74,73 @@ def _apply_tag_filters(records: list[dict], params: dict) -> list[dict]:
 
 
 def list_agents(params: dict, cursor: str | None, limit: int) -> dict:
-    """Return a filtered, paginated list of agents sorted by last active date."""
-    records = [asdict(a) for a in agent_repo.list_all()]
-    records = _apply_tag_filters(records, params)
-    filtered = apply_filters(records, params, FILTER_SPECS)
-    filtered.sort(key=lambda r: r.get("lastActiveDate", ""), reverse=True)
+    """Return a filtered, paginated list of agents sorted by last active date.
+
+    Filtering and sorting run on the stored records; only the page is turned
+    into dicts. Converting the whole collection first cost 2 400 conversions
+    to serve 100 rows at forty times the default seed.
+    """
+    records = _apply_tag_filters(agent_repo.list_all(), params)
+    filtered = apply_filters(
+        records,
+        params,
+        FILTER_SPECS + DOCUMENTED_FILTERS.get("/agents", []),
+    )
+    filtered.sort(key=lambda a: get_nested(a, "lastActiveDate") or "", reverse=True)
+    filtered = apply_query_options(filtered, params)
     page, next_cursor, total = paginate(filtered, cursor, limit, AGENT_CURSOR)
-    stripped = [strip_fields(r, AGENT_INTERNAL_FIELDS) for r in page]
-    return build_list_response(stripped, next_cursor, total)
+    stripped = [strip_fields(record_dict(a), AGENT_INTERNAL_FIELDS) for a in page]
+    return build_list_response(
+        stripped, next_cursor, total, definition="agents.schemas_AgentViewSchema_many_200"
+    )
 
 
 def count_agents(params: dict) -> dict:
     """Return the count of agents matching the given filter parameters."""
-    records = [asdict(a) for a in agent_repo.list_all()]
-    filtered = apply_filters(records, params, FILTER_SPECS)
-    return {"data": {"count": len(filtered)}}
+    records = _apply_tag_filters(agent_repo.list_all(), params)
+    filtered = apply_filters(
+        records,
+        params,
+        FILTER_SPECS + DOCUMENTED_FILTERS.get("/agents", []),
+    )
+    filtered = apply_query_options(filtered, params)
+    # S1's own AgentsCountSchema_200 declares `total`, not `count`.
+    return {"data": {"total": len(filtered)}}
 
 
 def list_passphrases(params: dict, cursor: str | None, limit: int) -> dict:
     """Return a paginated list of agent passphrases matching the given filters."""
-    records = [asdict(a) for a in agent_repo.list_all()]
-    filtered = apply_filters(records, params, FILTER_SPECS)
+    records = [record_dict(a) for a in agent_repo.list_all()]
+    filtered = apply_filters(
+        records,
+        params,
+        FILTER_SPECS + DOCUMENTED_FILTERS.get("/agents/passphrases", []),
+    )
+    filtered = apply_query_options(filtered, params)
+    # The schema's own columns, from the agent they belong to. Only three
+    # were filled, so the fixture supplied `id`, `uuid`, `domain` and
+    # `lastLoggedInUserName` — the same four values for all sixty agents, and
+    # an identity column a client cannot use.
     passphrases = [
-        {"agentId": r["id"], "computerName": r["computerName"], "passphrase": r["passphrase"]}
+        {
+            "id": r["id"],
+            "uuid": r.get("uuid"),
+            "domain": r.get("domain"),
+            "computerName": r["computerName"],
+            "lastLoggedInUserName": r.get("lastLoggedInUserName"),
+            "passphrase": r["passphrase"],
+            "createdAt": r.get("createdAt"),
+        }
         for r in filtered
     ]
     page, next_cursor, total = paginate(passphrases, cursor, limit)
-    return build_list_response(page, next_cursor, total)
-
-
-
-def get_agent(agent_id: str) -> dict | None:
-    """Return a single agent by ID with internal fields stripped, or None."""
-    agent = agent_repo.get(agent_id)
-    if not agent:
-        return None
-    return build_single_response(strip_fields(asdict(agent), AGENT_INTERNAL_FIELDS))
-
-
-def get_agent_passphrase(agent_id: str) -> dict | None:
-    """Return the disk-encryption passphrase for a given agent, or None."""
-    agent = agent_repo.get(agent_id)
-    if not agent:
-        return None
-    return {"data": {"passphrase": agent.passphrase}}
-
-
-def get_agent_processes(agent_id: str, cursor: str | None, limit: int) -> dict | None:
-    """Return a paginated list of running processes for the given agent, or None."""
-    if not agent_repo.exists(agent_id):
-        return None
-    processes = generate_processes_for_agent(agent_id)
-    page, next_cursor, total = paginate(processes, cursor, limit)
-    return build_list_response(page, next_cursor, total)
-
-
-def get_agent_applications(agent_id: str, cursor: str | None, limit: int) -> dict | None:
-    """Return a paginated list of installed applications for the given agent, or None."""
-    if not agent_repo.exists(agent_id):
-        return None
-    apps = [
-        r for r in store.get_all("installed_apps")
-        if r.get("agentId") == agent_id
-    ]
-    page, next_cursor, total = paginate(apps, cursor, limit)
-    return build_list_response(page, next_cursor, total)
+    return build_list_response(
+        page,
+        next_cursor,
+        total,
+        definition="agents.schemas_AgentPassphraseSchema_many_200",
+        strict=True,
+    )
 
 
 def list_applications_for_agents(
@@ -144,7 +148,8 @@ def list_applications_for_agents(
     cursor: str | None,
     limit: int,
     agent_is_decommissioned: str | None = None,
-    installed_at_between: str | None = None,
+    documented: dict | None = None,
+    application_ids: list[str] | None = None,
 ) -> dict:
     """Return installed applications across multiple agents (global endpoint).
 
@@ -155,13 +160,22 @@ def list_applications_for_agents(
         cursor: Pagination cursor.
         limit: Page size.
         agent_is_decommissioned: Filter by agent decommission status (``"true"``/``"false"``).
-        installed_at_between: Date range filter ``"START,END"`` for ``installedDate``.
+        documented: The other filters the swagger declares for this route.
+        application_ids: `?ids=`, the applications' own ids.  A filter, so it
+            runs before the page is cut: applied to the page instead, asking
+            for one application by id answered `totalItems: 0` whenever it
+            happened to fall past the first page — the same request answering
+            1 at `limit=1000` and 0 at `limit=10`.
     """
     apps = store.get_all("installed_apps")
 
     if agent_ids:
         agent_id_set = set(agent_ids)
         apps = [r for r in apps if r.get("agentId") in agent_id_set]
+
+    if application_ids:
+        wanted = set(application_ids)
+        apps = [r for r in apps if str(r.get("id")) in wanted]
 
     # Filter by agent decommission status
     if agent_is_decommissioned is not None:
@@ -172,23 +186,58 @@ def list_applications_for_agents(
                 decomm_agents.add(agent.id)
         apps = [r for r in apps if r.get("agentId") in decomm_agents]
 
-    # Filter by installedAt date range
-    if installed_at_between:
-        from utils.filtering import _parse_dt
-        parts = installed_at_between.split(",", 1)
-        if len(parts) == 2:
-            start_dt = _parse_dt(parts[0].strip())
-            end_dt = _parse_dt(parts[1].strip())
-            if start_dt and end_dt:
-                filtered: list[dict] = []
-                for r in apps:
-                    dt = _parse_dt(str(r.get("installedDate", "") or ""))
-                    if dt and start_dt <= dt <= end_dt:
-                        filtered.append(r)
-                apps = filtered
+    # Enriched before the documented filters run: half of them name an agent
+    # column (osType, agentMachineType), which the application record itself
+    # does not carry.
+    enriched = [_with_agent_fields(a) for a in apps]
+    if documented:
+        enriched = apply_filters(
+            enriched, documented, DOCUMENTED_FILTERS.get("/installed-applications", []),
+        )
+        # `sortBy`, `sortOrder` and `skip` are documented here too.
+        enriched = apply_query_options(enriched, documented)
 
-    page, next_cursor, total = paginate(apps, cursor, limit)
-    return build_list_response(page, next_cursor, total)
+    page, next_cursor, total = paginate(enriched, cursor, limit)
+    # The records themselves: each route shapes them with its own schema. This
+    # used to restrict here to the *per-agent* schema, which declares five
+    # fields — so the global endpoint lost `type`, `riskLevel` and every
+    # `agent*` field its own schema declares, and the completion filled them
+    # with fixture defaults. Every application came back owned by
+    # "MY_COMPUTER_1234".
+    #
+    # The cursor and the total travel with the page: the swagger declares
+    # both for this schema, and the caller used to answer with the page's own
+    # length as the total and no cursor at all — so a client saw one page and
+    # was told that was everything.
+    return {"data": page, "nextCursor": next_cursor, "totalItems": total}
+
+
+def _with_agent_fields(application: dict) -> dict:
+    """An installed application with the agent columns its global schema declares."""
+    agent = agent_repo.get(str(application.get("agentId", "")))
+    if agent is None:
+        return dict(application)
+    installed = application.get("installedDate")
+    return {
+        **application,
+        # The schema's own name for the record's `installedDate`; without it
+        # every application answered with the fixture's one date.
+        "installedAt": installed,
+        "createdAt": installed,
+        "updatedAt": installed,
+        "agentComputerName": agent.computerName,
+        "agentDomain": agent.domain,
+        "agentInfected": agent.infected,
+        "agentIsActive": agent.isActive,
+        "agentIsDecommissioned": agent.isDecommissioned,
+        "agentMachineType": agent.machineType,
+        "agentNetworkStatus": agent.networkStatus,
+        "agentOperationalState": agent.operationalState,
+        "agentOsType": agent.osType,
+        "agentUuid": agent.uuid,
+        "agentVersion": agent.agentVersion,
+        "osType": agent.osType,
+    }
 
 
 def list_processes_for_agents(agent_ids: list[str], cursor: str | None, limit: int) -> dict:
@@ -202,7 +251,9 @@ def list_processes_for_agents(agent_ids: list[str], cursor: str | None, limit: i
     for agent in targets:
         processes.extend(generate_processes_for_agent(agent.id))
     page, next_cursor, total = paginate(processes, cursor, limit)
-    return build_list_response(page, next_cursor, total)
+    return {
+        "data": [restrict_item(i, "agents.schemas_AgentProcessesSchema_many_200") for i in page]
+    }
 
 
 def get_agent_upload(agent_id: str, activity_id: str) -> bytes | None:

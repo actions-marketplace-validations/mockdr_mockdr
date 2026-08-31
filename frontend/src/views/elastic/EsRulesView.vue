@@ -139,14 +139,14 @@ onMounted(() => fetchRules())
 
     <!-- Filter bar -->
     <div class="card p-4 flex flex-wrap gap-3">
-      <select v-model="filterSeverity" class="select">
+      <select v-model="filterSeverity" class="select" aria-label="Severity">
         <option value="">All Severities</option>
         <option value="critical">Critical</option>
         <option value="high">High</option>
         <option value="medium">Medium</option>
         <option value="low">Low</option>
       </select>
-      <select v-model="filterEnabled" class="select">
+      <select v-model="filterEnabled" class="select" aria-label="Enabled">
         <option value="">All Status</option>
         <option value="true">Enabled</option>
         <option value="false">Disabled</option>
@@ -177,7 +177,7 @@ onMounted(() => fetchRules())
         </div>
         <div>
           <label class="text-xs text-s1-muted">Severity</label>
-          <select v-model="newRule.severity" class="select mt-1">
+          <select v-model="newRule.severity" class="select mt-1" aria-label="Severity">
             <option value="critical">Critical</option>
             <option value="high">High</option>
             <option value="medium">Medium</option>
@@ -190,7 +190,7 @@ onMounted(() => fetchRules())
         </div>
         <div>
           <label class="text-xs text-s1-muted">Type</label>
-          <select v-model="newRule.type" class="select mt-1">
+          <select v-model="newRule.type" class="select mt-1" aria-label="Type">
             <option value="query">Query</option>
             <option value="eql">EQL</option>
             <option value="threshold">Threshold</option>
@@ -212,19 +212,19 @@ onMounted(() => fetchRules())
       <table class="w-full">
         <thead class="border-b border-s1-border">
           <tr>
-            <th class="table-header w-10">
-              <input type="checkbox"
+            <th scope="col" class="table-header w-10">
+              <input type="checkbox" aria-label="Select row"
                 :checked="rules.length > 0 && rules.every(r => selected.has(r.id))"
                 @change="rules.every(r => selected.has(r.id)) ? selected.clear() : rules.forEach(r => selected.add(r.id))"
-                class="rounded border-s1-border bg-s1-bg accent-purple-500" />
+                class="rounded-sm border-s1-border bg-s1-bg accent-purple-500" />
             </th>
-            <th class="table-header text-left">Name</th>
-            <th class="table-header text-left">Severity</th>
-            <th class="table-header text-left">Risk Score</th>
-            <th class="table-header text-left">Enabled</th>
-            <th class="table-header text-left">Type</th>
-            <th class="table-header text-left">Tags</th>
-            <th class="table-header w-10"></th>
+            <th scope="col" class="table-header text-left">Name</th>
+            <th scope="col" class="table-header text-left">Severity</th>
+            <th scope="col" class="table-header text-left">Risk Score</th>
+            <th scope="col" class="table-header text-left">Enabled</th>
+            <th scope="col" class="table-header text-left">Type</th>
+            <th scope="col" class="table-header text-left">Tags</th>
+            <th scope="col" class="table-header w-10"></th>
           </tr>
         </thead>
         <tbody>
@@ -233,9 +233,9 @@ onMounted(() => fetchRules())
             <tr v-for="rule in rules" :key="rule.id" class="table-row"
               :class="selected.has(rule.id) ? 'bg-purple-500/5' : ''">
               <td class="table-cell" @click.stop>
-                <input type="checkbox" :checked="selected.has(rule.id)"
+                <input type="checkbox" aria-label="Select row" :checked="selected.has(rule.id)"
                   @change="selected.has(rule.id) ? selected.delete(rule.id) : selected.add(rule.id)"
-                  class="rounded border-s1-border bg-s1-bg accent-purple-500" />
+                  class="rounded-sm border-s1-border bg-s1-bg accent-purple-500" />
               </td>
               <td class="table-cell">
                 <div class="font-medium text-s1-text text-sm truncate max-w-[200px]">{{ rule.name }}</div>
@@ -252,7 +252,7 @@ onMounted(() => fetchRules())
                   @click="toggleEnabled(rule)"
                   class="relative inline-flex h-5 w-9 items-center rounded-full transition-colors"
                   :class="rule.enabled ? 'bg-purple-500' : 'bg-gray-600'"
-                >
+                 aria-label="Toggle rule enabled">
                   <span
                     class="inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform"
                     :class="rule.enabled ? 'translate-x-[18px]' : 'translate-x-[3px]'"
@@ -263,13 +263,13 @@ onMounted(() => fetchRules())
               <td class="table-cell">
                 <div class="flex flex-wrap gap-1">
                   <span v-for="tag in (rule.tags ?? []).slice(0, 3)" :key="tag"
-                    class="text-xs px-1.5 py-0.5 rounded bg-purple-500/10 text-purple-400">
+                    class="text-xs px-1.5 py-0.5 rounded-sm bg-purple-500/10 text-purple-400">
                     {{ tag }}
                   </span>
                 </div>
               </td>
               <td class="table-cell" @click.stop>
-                <button @click="deleteRule(rule.id)" class="btn-ghost text-red-400 p-1">
+                <button @click="deleteRule(rule.id)" class="btn-ghost text-red-400 p-1" aria-label="Delete rule">
                   <Trash2 class="w-3.5 h-3.5" />
                 </button>
               </td>

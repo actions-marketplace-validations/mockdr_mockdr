@@ -33,7 +33,7 @@ SOAR playbooks, SIEM connectors, and automation scripts point at mockdr without 
 | CrowdStrike Falcon               | `/cs`                  | OAuth2 client credentials                  | `{"resources": [...], "meta": {...}}`  |
 | Microsoft Defender for Endpoint  | `/mde`                 | OAuth2 client credentials                  | `{"value": [...]}` (OData)             |
 | Elastic Security                 | `/elastic` + `/kibana` | Basic Auth or API Key                      | Elasticsearch / Kibana JSON            |
-| Cortex XDR                       | `/xdr/public_api/v1`   | HMAC (`x-xdr-auth-id` + nonce + timestamp) | `{"reply": {...}}`                     |
+| Cortex XDR                       | `/xdr/public_api/v1`   | API key or SHA-256 digest (`x-xdr-auth-id`) | `{"reply": {...}}`                     |
 | Splunk SIEM                      | `/splunk`              | Basic Auth, Bearer, or HEC token           | Splunk REST JSON                       |
 | Microsoft Sentinel               | `/sentinel`            | OAuth2 client credentials                  | Azure ARM JSON                         |
 | Microsoft Graph API (Entra ID, Intune, M365, Security) | `/graph` | OAuth2 client credentials (plan-gated) | `{"value": [...]}` (OData)             |
@@ -73,12 +73,17 @@ Free tier -- no credit card required. Deploys the Docker image with default seed
 # Backend
 cd backend
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-PYTHONPATH=. .venv/bin/uvicorn main:app --port 8001 --reload
+PYTHONPATH=. .venv/bin/uvicorn main:app --port 8001 --reload --no-server-header
 
 # Frontend (separate terminal)
 cd frontend
+cp .env.example .env   # VITE_* mock credentials, inlined at build time
 npm install && npm run dev
 ```
+
+`./start.sh` and the Docker build create `frontend/.env` from `.env.example`
+automatically; only the manual path above needs the copy. Without it every
+vendor client in the UI authenticates as `undefined`.
 
 ## Authentication
 
@@ -118,7 +123,7 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8001/cs/devices/queries/
 
 ### Microsoft Defender for Endpoint
 
-OAuth2 client credentials flow. POST to `/mde/oauth2/v2.0/token` with `client_id`, `client_secret`, and `grant_type=client_credentials`.
+OAuth2 client credentials flow. POST to `/mde/oauth2/v2.0/token` with `client_id`, `client_secret`, and `grant_type=client_credentials`. The tenant-scoped URL real Entra uses — `/mde/{tenant}/oauth2/v2.0/token`, with tenant `a1b2c3d4-e5f6-7890-abcd-ef1234567890` or the verified domain `acmecorp.onmicrosoft.com` — is accepted too, so MSAL-shaped clients work unchanged. The same applies to `/graph` and `/sentinel`; see the [Graph integration guide](docs/graph-integration-guide.md) for tenant validation and `MOCKDR_STRICT_TENANT`.
 
 | Role    | Client ID                 | Client Secret             |
 | ------- | ------------------------- | ------------------------- |
@@ -165,7 +170,11 @@ curl -H "Authorization: ApiKey ZXMtYWRtaW4ta2V5LTAwMTptb2NrLWVzLWFkbWluLWFwaS1rZ
 
 ### Cortex XDR
 
-HMAC-based authentication. Every request must include four headers: `x-xdr-auth-id`, `x-xdr-nonce`, `x-xdr-timestamp`, and `Authorization` (SHA256 hash of key + nonce + timestamp).
+Both Cortex XDR authentication levels are supported.
+
+**Standard** — send the key itself: `x-xdr-auth-id` and `Authorization: <secret>`.
+
+**Advanced** — the key never leaves the client; send `x-xdr-auth-id`, `x-xdr-nonce`, `x-xdr-timestamp` and `Authorization`, the latter being `SHA256(key + nonce + timestamp)` over the plain concatenation (no delimiter).
 
 | Role    | API Key ID | Secret               |
 | ------- | ---------- | -------------------- |
@@ -174,16 +183,20 @@ HMAC-based authentication. Every request must include four headers: `x-xdr-auth-
 | Viewer  | `3`        | `xdr-viewer-secret`  |
 
 ```bash
-# Generate HMAC auth headers and list incidents
+# Standard auth — the key goes in the Authorization header
+curl -X POST http://localhost:8001/xdr/public_api/v1/incidents/get_incidents/ \
+  -H "x-xdr-auth-id: 1" \
+  -H "Authorization: xdr-admin-secret" \
+  -H "Content-Type: application/json" \
+  -d '{"request_data": {}}'
+
+# Advanced auth — hash key + nonce + timestamp instead
 NONCE=$(python3 -c "import secrets; print(secrets.token_hex(32))")
 TIMESTAMP=$(date +%s%3N)
-AUTH=$(python3 -c "
-import hashlib
-key = 'xdr-admin-secret'
-print(hashlib.sha256(f'{key}{NONCE}{TIMESTAMP}'.encode()).hexdigest())
-" NONCE="$NONCE" TIMESTAMP="$TIMESTAMP")
+AUTH=$(python3 -c "import hashlib,sys; print(hashlib.sha256(''.join(sys.argv[1:]).encode()).hexdigest())" \
+  "xdr-admin-secret" "$NONCE" "$TIMESTAMP")
 
-curl -X POST http://localhost:8001/xdr/public_api/v1/incidents/get_incidents \
+curl -X POST http://localhost:8001/xdr/public_api/v1/incidents/get_incidents/ \
   -H "x-xdr-auth-id: 1" \
   -H "x-xdr-nonce: $NONCE" \
   -H "x-xdr-timestamp: $TIMESTAMP" \
@@ -194,7 +207,9 @@ curl -X POST http://localhost:8001/xdr/public_api/v1/incidents/get_incidents \
 
 ### Splunk SIEM
 
-Supports three auth methods: **Basic Auth**, **Bearer Token** (session key from login), and **HEC Token** (`Authorization: Splunk <token>`) for HTTP Event Collector endpoints.
+Supports **Basic Auth**, a **session key** from login (`Authorization: Splunk <key>`, or `Bearer <key>` in the JWT scheme), and **HEC Tokens** (`Authorization: Splunk <token>`) for HTTP Event Collector endpoints.
+
+Like splunkd, responses are Atom XML unless you ask for JSON with `output_mode=json` — the Splunk SDKs always do. HEC is exempt and always answers JSON.
 
 **Basic Auth users:**
 
@@ -205,12 +220,13 @@ Supports three auth methods: **Basic Auth**, **Bearer Token** (session key from 
 | Viewer  | `viewer`  | `mockdr-viewer`  |
 
 ```bash
-# Get session key
-SESSION=$(curl -s -X POST http://localhost:8001/splunk/services/auth/login \
+# Get session key (output_mode=json — the bare call returns XML, as splunkd does)
+SESSION=$(curl -s -X POST "http://localhost:8001/splunk/services/auth/login?output_mode=json" \
   -d "username=admin&password=mockdr-admin" | jq -r .sessionKey)
 
 # Use session key
-curl -H "Authorization: Bearer $SESSION" http://localhost:8001/splunk/services/server/info
+curl -H "Authorization: Splunk $SESSION" \
+  "http://localhost:8001/splunk/services/server/info?output_mode=json"
 ```
 
 **HEC Tokens** (use as `Authorization: Splunk <token>`):
@@ -229,13 +245,19 @@ OAuth2 client credentials flow. POST to `/sentinel/oauth2/v2.0/token` with `clie
 | ------------------------- | ----------------------------- |
 | `sentinel-mock-client-id` | `sentinel-mock-client-secret` |
 
+Management-plane requests require `?api-version=`, exactly as Azure Resource Manager does — a request without it is answered with `400 MissingApiVersionParameter`. The Log Analytics query endpoint (`/sentinel/v1/workspaces/...`) is not ARM and takes no api-version.
+
 ```bash
 TOKEN=$(curl -s -X POST http://localhost:8001/sentinel/oauth2/v2.0/token \
   -d "client_id=sentinel-mock-client-id&client_secret=sentinel-mock-client-secret" \
   | jq -r .access_token)
 
+WS=/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/mockdr-rg
+WS=$WS/providers/Microsoft.OperationalInsights/workspaces/mockdr-workspace
+WS=$WS/providers/Microsoft.SecurityInsights
+
 curl -H "Authorization: Bearer $TOKEN" \
-  http://localhost:8001/sentinel/subscriptions/mock-sub/resourceGroups/mock-rg/providers/Microsoft.OperationalInsights/workspaces/mock-ws/providers/Microsoft.SecurityInsights/incidents
+  "http://localhost:8001/sentinel$WS/incidents?api-version=2024-03-01"
 ```
 
 ### Microsoft Graph API
@@ -286,6 +308,58 @@ curl -X POST -H "Authorization: Bearer $P1_TOKEN" -H "Content-Type: application/
 | Intune Device Management | ❌ | ✅ | ✅ |
 | Attack Simulation | ❌ | ✅ | ❌ |
 
+## Behaviour that will surprise you
+
+Two things this mock does are faithful to the products and unlike most
+mocks. Both will look like bugs the first time you meet them, and both are
+there because a mock that is easier than the product lets a broken client
+pass.
+
+### A write to Elasticsearch is not searchable until a refresh
+
+```bash
+curl -u elastic:mock-elastic-password -XPOST localhost:5001/elastic/my-index/_doc/1 \
+     -H 'Content-Type: application/json' -d '{"a":1}'
+curl -u elastic:mock-elastic-password localhost:5001/elastic/my-index/_search
+# hits.total.value: 0
+
+curl -u elastic:mock-elastic-password -XPOST localhost:5001/elastic/my-index/_refresh
+curl -u elastic:mock-elastic-password localhost:5001/elastic/my-index/_search
+# hits.total.value: 1
+```
+
+Elasticsearch is near-real-time: an indexed document reaches the search
+index at the next refresh, not at the write. Clients that index and then
+immediately search are the single most common Elasticsearch integration bug,
+and a mock that answers straight away hides it. Pass `?refresh=true` (or
+`wait_for`) on the write, or call `_refresh`, exactly as you would against a
+real cluster. There is no switch to turn this off.
+
+### A parameter whose value its type cannot hold is refused
+
+A filter the vendor documents as `integer`, `boolean` or a timestamp is
+checked before it is applied:
+
+```bash
+# 400, in SentinelOne's own validation envelope
+curl -H "Authorization: ApiToken $TOKEN" \
+     'localhost:5001/web/api/v2.1/agents?coreCount__lt=abc'
+curl -H "Authorization: ApiToken $TOKEN" \
+     'localhost:5001/web/api/v2.1/threats?resolved=maybe'
+curl -H "Authorization: ApiToken $TOKEN" \
+     'localhost:5001/web/api/v2.1/agents?createdAt__gte=not-a-date'
+```
+
+Earlier releases answered `200` to all three and quietly ignored the filter,
+or compared the value as text — so `?resolved=maybe` came back with every
+unresolved threat and `?coreCount__lt=abc` with the whole estate. A client
+with a formatting bug was handed a filtered-looking result and never told.
+Every valid spelling still works, including every ISO-8601 form and the
+epoch milliseconds a dated `__between` documents.
+
+If you are upgrading from 2.3.x and a request that used to succeed now
+answers `400`, read the `detail`: it names the parameter and what it wanted.
+
 ## API Coverage
 
 ### SentinelOne (prefix: `/web/api/v2.1`)
@@ -319,14 +393,12 @@ curl -X POST -H "Authorization: Bearer $P1_TOKEN" -H "Content-Type: application/
 | Auth        | `POST /oauth2/token` (client credentials flow)               |
 | Hosts       | List, get, actions (contain, lift_containment, hide, unhide) |
 | Detections  | List, get, update status                                     |
-| Incidents   | List, get, update, perform actions                           |
 | IOCs        | CRUD (custom indicators)                                     |
-| Legacy IOCs | Legacy indicator API                                         |
 | Host Groups | CRUD + member management                                     |
-| Users       | List, get                                                    |
+| Users       | Query ids, get by ids (`POST …/users/GET/v1`)                |
 | Processes   | Process detail lookup                                        |
-| Quarantine  | List, get, actions                                           |
-| Cases       | List, get, create, update                                    |
+| Quarantine  | Query ids, get by ids (`POST …/GET/v1`), actions             |
+| Cases       | Query ids, add/remove tags (the documented routes)           |
 
 ### Microsoft Defender for Endpoint (prefix: `/mde`)
 
@@ -335,10 +407,10 @@ curl -X POST -H "Authorization: Bearer $P1_TOKEN" -H "Content-Type: application/
 | Auth             | `POST /oauth2/v2.0/token` (client credentials flow) |
 | Machines         | List, get, actions (isolate, unisolate, scan, more) |
 | Alerts           | List, get, update, create                           |
-| Indicators       | List, get, create, update, delete                   |
+| Indicators       | List, create, delete, batch delete                  |
 | Machine Actions  | List, get, submit actions                           |
-| Investigations   | List, get, start, collect                           |
-| Advanced Hunting | Run KQL queries                                     |
+| Investigations   | List, get, start                                    |
+| Advanced Hunting | Run KQL queries — evaluated, not canned              |
 | Software         | List, get (TVM)                                     |
 | Vulnerabilities  | List, get (TVM CVEs)                                |
 | File Info        | File information lookup                             |
@@ -360,14 +432,14 @@ curl -X POST -H "Authorization: Bearer $P1_TOKEN" -H "Content-Type: application/
 
 | Domain          | Endpoints                                                    |
 | --------------- | ------------------------------------------------------------ |
-| Auth            | HMAC header validation (`x-xdr-auth-id` + nonce + timestamp) |
+| Auth            | Standard API key or advanced SHA-256 digest (`x-xdr-auth-id`) |
 | Incidents       | List, get, update, extra data                                |
-| Alerts          | List, get, update, multi-events                              |
+| Alerts          | List by filter, list with events (`get_alerts_multi_events`), original alerts, insert (parsed, CEF) |
 | Endpoints       | List, get, isolate, unisolate, scan, policy                  |
 | Scripts         | List, get, execute, execution status/results                 |
-| IOCs            | CRUD (indicators of compromise)                              |
+| IOCs            | Insert (`tim_insert_jsons`)                                  |
 | Actions         | Action center — list, get, status                            |
-| Hash Exceptions | Allowlist/blocklist list + CRUD                              |
+| Hash Exceptions | Allowlist/blocklist add, remove                              |
 | Audit           | Management + agent audit logs                                |
 | Distributions   | Distribution list                                            |
 | XQL             | Start query, get results, quota                              |
@@ -393,19 +465,27 @@ curl -X POST -H "Authorization: Bearer $P1_TOKEN" -H "Content-Type: application/
 
 mockdr includes a **real SPL parser and execution engine** that runs queries against the in-memory event store. Supported pipeline commands:
 
-| Command  | Example                                                           | Description                                    |
-| -------- | ----------------------------------------------------------------- | ---------------------------------------------- |
-| `search` | `search index=sentinelone sourcetype=sentinelone:channel:threats` | Filter by index, sourcetype, host, field=value |
-| `where`  | `where severity="critical"`                                       | Field value filtering                          |
-| `head`   | `head 20`                                                         | Limit to first N results                       |
-| `tail`   | `tail 10`                                                         | Limit to last N results                        |
-| `table`  | `table _time host classification`                                 | Project specific fields                        |
-| `stats`  | `stats count by classification`                                   | Aggregate by field                             |
-| `sort`   | `sort -count`                                                     | Sort ascending/descending                      |
-| `rename` | `rename computerName as hostname`                                 | Rename fields                                  |
-| `eval`   | `eval risk=severity*10`                                           | Evaluate expressions                           |
+Commands run in the order you write them, so `| head 1 | sort _time` and `| sort _time | head 1` differ as they do in Splunk.
 
-Time modifiers (`earliest=-24h@h latest=now`) and the `` `notable` `` macro are also supported.
+| Command        | Example                                                           | Description                                       |
+| -------------- | ----------------------------------------------------------------- | ------------------------------------------------- |
+| `search`       | `search index=sentinelone NOT sourcetype=stash`                   | Filter by index, sourcetype, host, field=value; supports `AND`/`OR`/`NOT`, parentheses and `*` wildcards |
+| `where`        | `where severity="critical" AND count > 5`                         | Real comparison operators, not just equality      |
+| `eval`         | `eval risk=severity*10, tier=if(risk>50,"high","low")`            | Arithmetic, `.` concatenation, `if`/`case`/`coalesce`/`upper` and friends |
+| `stats`        | `stats count, avg(risk) as mean by classification`                | `count`/`sum`/`avg`/`min`/`max`/`dc`/`values`/`list`/`median`, with aliases |
+| `timechart`    | `timechart span=1h count by sourcetype`                           | Bucket over time                                  |
+| `top` / `rare` | `top 5 sourcetype`                                                | Ranked tables with `count` and `percent`          |
+| `dedup`        | `dedup host sourcetype`                                           | First row per distinct key                        |
+| `table`        | `table _time host classification`                                 | Project specific fields                           |
+| `fields`       | `fields - _raw`                                                   | Include or exclude fields                         |
+| `rex`          | `rex field=host "(?<site>^[a-z]+)"`                               | Extract named capture groups                      |
+| `regex`        | `regex host="^wkstn"`                                             | Filter by regular expression                      |
+| `sort`         | `sort sourcetype, -count`                                         | Several keys; numeric where the values are numbers |
+| `head` / `tail`| `head 20`                                                         | First or last N results                           |
+| `rename`       | `rename computerName as hostname`                                 | Rename fields                                     |
+| `fillnull`     | `fillnull value=0 count`                                          | Replace empty values                              |
+
+Time modifiers (`earliest=-24h@h latest=now`) and the `` `notable` `` macro are also supported. A command the engine does not implement is reported in the job's `messages` rather than silently ignored, so a query that cannot run does not look like one that returned nothing.
 
 ```bash
 # Run a one-shot search
@@ -414,6 +494,22 @@ curl -u admin:mockdr-admin -X POST \
   -d 'search=search index=sentinelone sourcetype=sentinelone:channel:threats | stats count by classification | sort -count' \
   -d 'output_mode=json'
 ```
+
+#### Advanced Hunting (KQL)
+
+`POST /mde/api/advancedqueries/run` evaluates the query against tables projected from the same seeded data the REST endpoints serve, so a hunting result cannot contradict `/api/machines` or `/api/alerts`.
+
+Tables: `DeviceInfo`, `AlertInfo`, `AlertEvidence`, `DeviceTvmSoftwareInventory`, `DeviceTvmSoftwareVulnerabilities`.
+
+Operators: `where`, `project`, `project-away`, `extend`, `summarize ... by`, `order by`, `take`/`limit`, `top`, `distinct`, `count` — with `==`, `!=`, `<`, `>`, `contains`, `startswith`, `endswith`, `has`, `in`, `matches regex`, combined with `and`/`or`/`not`.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" -X POST \
+  "http://localhost:8001/mde/api/advancedqueries/run" \
+  -d '{"Query":"DeviceInfo | where OSPlatform == \"Windows10\" | summarize Devices=count() by HealthStatus | order by Devices desc"}'
+```
+
+A query naming a table that does not exist, or an operator the engine does not implement, is answered with `400` rather than rows that were never asked for.
 
 ### Microsoft Sentinel (prefix: `/sentinel`)
 
@@ -521,9 +617,9 @@ All five EDR vendor data sets are **replayed into Splunk indexes** with realisti
 | ------------------ | ------------------------------------ | --------------------------------------------------------------------------------------------- |
 | `sentinelone`      | S1 threats, agents, activities       | `sentinelone:channel:threats`, `sentinelone:channel:agents`, `sentinelone:channel:activities` |
 | `crowdstrike`      | CS detections, incidents             | `CrowdStrike:Event:Streams:JSON`                                                              |
-| `msdefender`       | MDE alerts, machines                 | `ms:defender:endpoint:alerts`, `ms:defender:endpoint:machines`                                |
+| `msdefender`       | MDE alerts, machines                 | `ms:defender:atp:alerts`, `ms:defender:machines`                                |
 | `elastic_security` | Elastic alerts, endpoints            | `elastic:security:alerts`, `elastic:security:endpoints`                                       |
-| `cortex_xdr`       | XDR incidents, alerts, endpoints     | `pan:xdr:incidents`, `pan:xdr:alerts`, `pan:xdr:endpoints`                                    |
+| `cortex_xdr`       | XDR incidents, alerts, endpoints     | `pan:xdr:incident`, `pan:xdr:alert`, `pan:xdr:endpoint`                                    |
 | `notable`          | ES notable events from all 5 vendors | `stash`                                                                                       |
 | `main`             | Default index                        | —                                                                                             |
 | `_internal`        | Splunk internal logs                 | —                                                                                             |
@@ -594,7 +690,7 @@ search index=sentinelone OR index=crowdstrike OR index=msdefender
 
 All data is **in-memory** by default -- mutations survive until server restart or `/_dev/reset`.
 
-**Optional persistence:** set `MOCKDR_PERSIST=/path/to/state.json` to save state across restarts. The server debounces writes (2 s) and uses atomic file replacement to prevent corruption.
+**Optional persistence:** set `MOCKDR_PERSIST=/path/to/state.json` to save state across restarts. The server debounces writes (2 s) and uses atomic file replacement to prevent corruption. The snapshot records the version that wrote it; loading one from another release logs which, and a snapshot whose records no longer parse is moved to `state.json.corrupt` and the server seeds fresh rather than serve a hollowed-out store. In Docker the path must be on a writable volume — the compose file runs the container `read_only`.
 
 ## Configuration
 
@@ -604,7 +700,13 @@ All data is **in-memory** by default -- mutations survive until server restart o
 | `SEED_COUNT_THREATS` | 30                                            | S1 threats to seed                                                                                 |
 | `SEED_COUNT_ALERTS`  | 20                                            | S1 alerts to seed                                                                                  |
 | `MOCKDR_PERSIST`     | (none)                                        | File path for JSON state persistence across restarts                                               |
-| `CORS_ORIGINS`       | `http://localhost:5173,http://localhost:8001` | Comma-separated allowed CORS origins                                                               |
+| `CORS_ORIGINS`       | `http://localhost:3000,http://localhost:8001,http://localhost:5001` | Comma-separated allowed CORS origins                                                               |
+| `MOCKDR_STRICT_TENANT` | `true`                                      | Require the tenant in an Entra token URL (`/{tenant}/oauth2/v2.0/token`) to match the mock tenant; set `false` to accept any tenant |
+| `MOCKDR_SPLUNK_DISPATCH_SECONDS` | `0`                             | How long a Splunk search job takes to reach `DONE`. `0` completes immediately and keeps responses deterministic; set e.g. `5` to make `QUEUED` → `PARSING` → `RUNNING` → `FINALIZING` observable, so a client's `isDone` polling loop is actually exercised |
+| `MOCKDR_SPLUNK_HEC_QUERY_STRING_AUTH` | `false`                 | Whether HEC honours its token as `?token=`, mirroring `inputs.conf`'s `allowQueryStringAuth`. Off by default because that is splunkd's default: a valid token sent this way is refused with `400 {"code": 16}` until the setting is on |
+| `MOCKDR_MAX_BODY_BYTES` | `16777216` (16 MiB)                        | Largest request body accepted; a larger one answers `413` before any byte is read, as a reverse proxy in front of the real products would |
+| `SPLUNK_SESSION_TTL_SECONDS` | `28800`                               | Lifetime of a Splunk session key from `/services/auth/login` |
+| `ES_ADMIN_PASSWORD`, `ES_ANALYST_PASSWORD`, `ES_VIEWER_PASSWORD` | `mock-elastic-password`, `mock-analyst-password`, `mock-viewer-password` | Passwords of the three Elasticsearch users; the only credentials that can be changed without editing a seeder |
 
 ## Middleware Stack
 
@@ -711,7 +813,7 @@ The proxy supports **all eight vendors** with vendor-appropriate authentication:
 | CrowdStrike Falcon | OAuth2 client credentials | `https://api.crowdstrike.com` |
 | Microsoft Defender | OAuth2 client credentials | `https://api.securitycenter.microsoft.com` |
 | Elastic Security | Basic Auth / API Key | `https://elastic.example.com:9200` |
-| Cortex XDR | HMAC (key ID + secret) | `https://api-tenant.xdr.paloaltonetworks.com` |
+| Cortex XDR | API key (key ID + secret) | `https://api-tenant.xdr.paloaltonetworks.com` |
 | Splunk SIEM | Basic Auth / Bearer | `https://splunk.example.com:8089` |
 | Microsoft Sentinel | OAuth2 client credentials | `https://management.azure.com` |
 | Microsoft Graph | OAuth2 client credentials | `https://graph.microsoft.com` |
@@ -815,7 +917,7 @@ backend/
 │   ├── cs_auth.py             # CrowdStrike OAuth2 Bearer auth
 │   ├── mde_auth.py            # MDE OAuth2 Bearer auth
 │   ├── es_auth.py             # Elastic Basic Auth + API Key auth
-│   ├── xdr_auth.py            # Cortex XDR HMAC auth
+│   ├── xdr_auth.py            # Cortex XDR API key auth
 │   ├── splunk_auth.py         # Splunk Basic Auth + Bearer + HEC auth
 │   ├── sentinel_auth.py       # Sentinel Azure AD OAuth2 auth
 │   ├── graph_auth.py          # Graph Azure AD OAuth2 auth (plan-gated)

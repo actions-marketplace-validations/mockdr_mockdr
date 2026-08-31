@@ -46,8 +46,16 @@ async function fetchCases(p = 1): Promise<void> {
   loading.value = true
   page.value = p
   try {
-    const res = await esCasesApi.find({ page: p, per_page: perPage, sortField: 'created_at', sortOrder: 'desc' })
-    cases.value = res.data ?? []
+    // `perPage`, not `per_page` — see EsDashboardView. And Kibana's cases
+    // sort accepts only createdAt, updatedAt, closedAt, title, status,
+    // severity and category: `created_at` is refused with
+    // `Invalid value "created_at" supplied to "sortField"`, so this list
+    // answered 400 and rendered empty.
+    const res = await esCasesApi.find({ page: p, perPage, sortField: 'createdAt', sortOrder: 'desc' })
+    // `cases`, not `data`: the Cases API does not use the shape the
+    // detection-engine routes do. Reading `data` left the table empty
+    // while the count above it read `res.total` and said otherwise.
+    cases.value = res.cases ?? []
     total.value = res.total ?? cases.value.length
   } finally {
     loading.value = false
@@ -110,7 +118,7 @@ onMounted(() => fetchCases())
         </div>
         <div>
           <label class="text-xs text-s1-muted">Severity</label>
-          <select v-model="newCase.severity" class="select mt-1">
+          <select v-model="newCase.severity" class="select mt-1" aria-label="Severity">
             <option value="critical">Critical</option>
             <option value="high">High</option>
             <option value="medium">Medium</option>
@@ -140,12 +148,12 @@ onMounted(() => fetchCases())
       <table class="w-full">
         <thead class="border-b border-s1-border">
           <tr>
-            <th class="table-header text-left">Title</th>
-            <th class="table-header text-left">Status</th>
-            <th class="table-header text-left">Severity</th>
-            <th class="table-header text-left">Tags</th>
-            <th class="table-header text-left">Comments</th>
-            <th class="table-header text-left">Created</th>
+            <th scope="col" class="table-header text-left">Title</th>
+            <th scope="col" class="table-header text-left">Status</th>
+            <th scope="col" class="table-header text-left">Severity</th>
+            <th scope="col" class="table-header text-left">Tags</th>
+            <th scope="col" class="table-header text-left">Comments</th>
+            <th scope="col" class="table-header text-left">Created</th>
           </tr>
         </thead>
         <tbody>
@@ -155,7 +163,7 @@ onMounted(() => fetchCases())
               v-for="c in cases" :key="c.id"
               class="table-row"
               @click="router.push(`/elastic/cases/${c.id}`)"
-            >
+             tabindex="0" role="link" @keydown.enter.prevent="router.push(`/elastic/cases/${c.id}`)">
               <td class="table-cell">
                 <div class="font-medium text-s1-text text-sm truncate max-w-[250px]">{{ c.title }}</div>
                 <div class="text-xs text-s1-muted">by {{ c.created_by?.username ?? 'unknown' }}</div>
@@ -175,7 +183,7 @@ onMounted(() => fetchCases())
               <td class="table-cell">
                 <div class="flex flex-wrap gap-1">
                   <span v-for="tag in (c.tags ?? []).slice(0, 3)" :key="tag"
-                    class="text-xs px-1.5 py-0.5 rounded bg-purple-500/10 text-purple-400">
+                    class="text-xs px-1.5 py-0.5 rounded-sm bg-purple-500/10 text-purple-400">
                     {{ tag }}
                   </span>
                 </div>

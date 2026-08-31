@@ -1,13 +1,10 @@
 """Microsoft Graph Users endpoints."""
 from __future__ import annotations
 
-from dataclasses import asdict
-
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from api.graph_auth import require_graph_auth
 from application.graph.users import queries as user_queries
-from repository.graph.user_repo import graph_user_repo
 from utils.graph_response import build_graph_error_response
 
 router = APIRouter(tags=["Graph Users"])
@@ -18,19 +15,28 @@ async def get_me(
     select: str = Query(None, alias="$select"),
     current_client: dict = Depends(require_graph_auth),
 ) -> dict:
-    """Return the current user (first user in the store as mock)."""
-    users = graph_user_repo.list_all()
-    if not users:
-        raise HTTPException(404, detail=build_graph_error_response("NotFound", "No users found"))
-    return asdict(users[0])
+    """Reject ``/me`` the way Graph does under app-only authentication.
+
+    ``/me`` resolves the signed-in user, and the client-credentials flow this
+    mock implements has none. Real Graph answers 400; returning some user
+    instead would let an integration ship a call that cannot work in
+    production.
+
+    Raises:
+        HTTPException: 400 always — there is no delegated user to resolve.
+    """
+    raise HTTPException(400, detail=build_graph_error_response(
+        "Request_BadRequest",
+        "/me request is only valid with delegated authentication flow.",
+    ))
 
 
 @router.get("/v1.0/users")
 async def list_users(
     request: Request,
     filter_str: str = Query(None, alias="$filter"),
-    top: int = Query(100, alias="$top", le=999),
-    skip: int = Query(0, alias="$skip"),
+    top: int = Query(100, alias="$top", ge=1, le=999),
+    skip: int = Query(0, alias="$skip", ge=0),
     orderby: str = Query(None, alias="$orderby"),
     select: str = Query(None, alias="$select"),
     search: str = Query(None, alias="$search"),
@@ -49,8 +55,8 @@ async def list_users(
 async def list_users_beta(
     request: Request,
     filter_str: str = Query(None, alias="$filter"),
-    top: int = Query(100, alias="$top", le=999),
-    skip: int = Query(0, alias="$skip"),
+    top: int = Query(100, alias="$top", ge=1, le=999),
+    skip: int = Query(0, alias="$skip", ge=0),
     orderby: str = Query(None, alias="$orderby"),
     select: str = Query(None, alias="$select"),
     search: str = Query(None, alias="$search"),
@@ -72,7 +78,7 @@ async def get_user(
     _: dict = Depends(require_graph_auth),
 ) -> dict:
     """Get a single user by ID or userPrincipalName."""
-    result = user_queries.get_user(user_id)
+    result = user_queries.get_user(user_id, select=select)
     if result is None:
         from fastapi import HTTPException
 
@@ -80,7 +86,7 @@ async def get_user(
         raise HTTPException(
             404,
             detail=build_graph_error_response(
-                "NotFound",
+                "Request_ResourceNotFound",
                 f"User '{user_id}' not found",
             ),
         )
@@ -91,13 +97,15 @@ async def get_user(
 async def list_user_member_of(
     user_id: str,
     filter_str: str = Query(None, alias="$filter"),
-    top: int = Query(100, alias="$top", le=999),
-    skip: int = Query(0, alias="$skip"),
+    top: int = Query(100, alias="$top", ge=1, le=999),
+    skip: int = Query(0, alias="$skip", ge=0),
     select: str = Query(None, alias="$select"),
     _: dict = Depends(require_graph_auth),
 ) -> dict:
     """List groups and directory roles a user is a member of."""
-    return user_queries.get_user_member_of(user_id)
+    return user_queries.get_user_member_of(
+        user_id, filter_str=filter_str, top=top, skip=skip, select=select,
+    )
 
 
 @router.get("/v1.0/users/{user_id}/mailFolders/inbox/messageRules")

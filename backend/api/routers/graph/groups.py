@@ -13,8 +13,8 @@ router = APIRouter(tags=["Graph Groups"])
 @router.get("/v1.0/groups")
 async def list_groups(
     filter_str: str = Query(None, alias="$filter"),
-    top: int = Query(100, alias="$top", le=999),
-    skip: int = Query(0, alias="$skip"),
+    top: int = Query(100, alias="$top", ge=1, le=999),
+    skip: int = Query(0, alias="$skip", ge=0),
     orderby: str = Query(None, alias="$orderby"),
     select: str = Query(None, alias="$select"),
     search: str = Query(None, alias="$search"),
@@ -34,11 +34,13 @@ async def get_group(
     _: dict = Depends(require_graph_auth),
 ) -> dict:
     """Get a single group by ID."""
-    result = group_queries.get_group(group_id)
+    result = group_queries.get_group(group_id, select=select)
     if result is None:
         raise HTTPException(
             404,
-            detail=build_graph_error_response("NotFound", f"Group '{group_id}' not found"),
+            detail=build_graph_error_response(
+                "Request_ResourceNotFound", f"Group '{group_id}' not found",
+            ),
         )
     return result
 

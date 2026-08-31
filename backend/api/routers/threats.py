@@ -1,12 +1,14 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel
+from starlette.requests import Request
 
 from api.auth import require_auth, require_write
 from api.dto.common import FilterBody
 from application.threats import commands as threat_commands
 from application.threats import queries as threat_queries
 from config import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
+from utils.documented_params import documented_openapi, documented_params
 
 router = APIRouter(tags=["Threats"])
 
@@ -19,9 +21,17 @@ class NoteBody(BaseModel):
 
 # ── Queries ───────────────────────────────────────────────────────────────────
 
-@router.get("/threats")
+
+@router.get("/threats", openapi_extra=documented_openapi("/threats"))
 def list_threats(
+    request: Request,
     ids: str = Query(None),
+    # `tenant=true` asks for the whole tenant rather than the caller's own
+    # scope. mockdr seeds one tenant, and the account scoping a non-admin
+    # token carries still applies, so the answer is the same set — but the
+    # parameter is declared rather than silently dropped.
+    tenant: bool = Query(None),
+    accountIds: str = Query(None),
     siteIds: str = Query(None),
     groupIds: str = Query(None),
     agentIds: str = Query(None),
@@ -36,11 +46,18 @@ def list_threats(
     query: str = Query(None),
     createdAt__gte: str = Query(None),
     createdAt__lte: str = Query(None),
+    sortBy: str = Query(None),
+    sortOrder: str = Query(None),
+    skip: int = Query(None),
     cursor: str = Query(None),
-    limit: int = Query(DEFAULT_PAGE_SIZE, le=MAX_PAGE_SIZE),
+    limit: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
 ) -> dict:
     """Return a filtered, paginated list of threats."""
-    params = {k: v for k, v in locals().items() if v is not None and k not in ("cursor", "limit")}
+    params = {
+        k: v for k, v in locals().items()
+        if v is not None and k not in ("cursor", "limit", "request")
+    }
+    params.update(documented_params(request, "/threats"))
     return threat_queries.list_threats(params, cursor, limit)
 
 
@@ -78,28 +95,11 @@ def _download_threat_file(threat_id: str) -> Response:
     )
 
 
-@router.get("/threats/{threat_id}/fetch-file")
-def download_fetch_file(threat_id: str, _: dict = Depends(require_auth)) -> Response:
-    """Download the fetched file for the given threat (XSOAR-compatible path)."""
-    return _download_threat_file(threat_id)
-
-
-@router.get("/threats/{threat_id}/fetched-file")
+@router.get("/threats/{threat_id}/download-from-cloud")
 def download_fetched_file(threat_id: str, _: dict = Depends(require_auth)) -> Response:
     """Download the fetched file for the given threat (legacy path)."""
     return _download_threat_file(threat_id)
 
-
-@router.get("/threats/{threat_id}")
-def get_threat(threat_id: str) -> dict:
-    """Return a single threat by ID."""
-    result = threat_queries.get_threat(threat_id)
-    if not result:
-        raise HTTPException(status_code=404)
-    return result
-
-
-# ── Commands (real S1 API paths) ──────────────────────────────────────────────
 
 @router.post("/threats/analyst-verdict")
 def set_analyst_verdict(body: FilterBody, current_user: dict = Depends(require_write)) -> dict:
@@ -169,7 +169,6 @@ def add_note(
     if not result:
         raise HTTPException(status_code=404)
     return result
-
 
 
 @router.post("/threats/fetch-file")

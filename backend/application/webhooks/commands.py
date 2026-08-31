@@ -5,9 +5,10 @@ import hashlib
 import hmac
 import json
 import logging
+import queue
 import threading
 import time
-from dataclasses import asdict
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -19,12 +20,53 @@ from repository.webhook_repo import webhook_repo
 from utils.dt import utc_now
 from utils.id_gen import new_id
 from utils.internal_fields import AGENT_INTERNAL_FIELDS
+from utils.serde import record_dict
 
 logger = logging.getLogger(__name__)
 
 # Retry configuration
+class _DeliveryPool:
+    """A fixed set of daemon threads draining a queue of delivery calls."""
+
+    def __init__(self, workers: int) -> None:
+        self._queue: queue.Queue[tuple[Callable[..., None], tuple[object, ...]]] = queue.Queue()
+        self._open = 0  # submitted, not yet finished
+        self._cv = threading.Condition()
+        for n in range(workers):
+            threading.Thread(
+                target=self._run, name=f"webhook-{n}", daemon=True
+            ).start()
+
+    def submit(self, fn: Callable[..., None], *args: object) -> None:
+        with self._cv:
+            self._open += 1
+        self._queue.put((fn, args))
+
+    def wait(self, timeout: float) -> None:
+        with self._cv:
+            self._cv.wait_for(lambda: self._open == 0, timeout=timeout)
+
+    def _run(self) -> None:
+        while True:
+            fn, args = self._queue.get()
+            try:
+                fn(*args)
+            except Exception:  # noqa: BLE001 - a worker must outlive any delivery
+                logger.exception("Webhook delivery crashed")
+            finally:
+                with self._cv:
+                    self._open -= 1
+                    self._cv.notify_all()
+
+
 MAX_RETRIES = 3
 BACKOFF_BASE = 1  # seconds; delays will be 1s, 2s, 4s
+
+# Deliveries run on a bounded pool of daemon workers: a scenario that fires
+# hundreds of events at several receivers queues, instead of starting a
+# sleeping thread per subscription per event — and shutdown never waits on
+# a receiver (ThreadPoolExecutor's threads would be joined at exit).
+_DELIVERIES = _DeliveryPool(workers=8)
 
 # Fields present on mock domain objects that are NOT part of the real S1 API.
 # Stripped from every webhook delivery so the payload matches the real format.
@@ -63,7 +105,7 @@ def create_webhook(body: dict, user_id: str | None = None) -> dict:
         updatedAt=now,
     )
     webhook_repo.save(sub)
-    result = asdict(sub)
+    result = record_dict(sub)
     if result.get("secret"):
         result["secret"] = "****" + result["secret"][-4:] if len(result["secret"]) >= 4 else "****"
     return {"data": result}
@@ -116,7 +158,28 @@ def _deliver_with_retries(
     """
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            httpx.post(sub.url, content=body_json, headers=headers, timeout=5.0)
+            response = httpx.post(sub.url, content=body_json, headers=headers, timeout=5.0)
+            # A receiver that answers 5xx did not take the event; 4xx means it
+            # never will. Only a 2xx/3xx is a delivery.
+            if response.status_code >= 500:
+                raise httpx.HTTPStatusError(
+                    f"receiver answered {response.status_code}",
+                    request=response.request,
+                    response=response,
+                )
+            if response.status_code >= 400:
+                record_delivery(DeliveryEntry(
+                    subscription_id=sub.id,
+                    event_type=event_type,
+                    status="failure",
+                    attempt=attempt,
+                    timestamp=utc_now(),
+                    error=f"receiver answered {response.status_code}",
+                ))
+                logger.error(
+                    "Webhook rejected (%d) for %s → %s", response.status_code, event_type, sub.url
+                )
+                return
             record_delivery(DeliveryEntry(
                 subscription_id=sub.id,
                 event_type=event_type,
@@ -186,9 +249,9 @@ def fire_event(event_type: str, payload: dict[str, Any]) -> None:
 
     for sub in subscriptions:
         headers = _build_headers(event_type, sub, body_json)
-        t = threading.Thread(
-            target=_deliver_with_retries,
-            args=(event_type, sub, body_json, headers),
-            daemon=True,
-        )
-        t.start()
+        _DELIVERIES.submit(_deliver_with_retries, event_type, sub, body_json, headers)
+
+
+def wait_for_deliveries(timeout: float = 5.0) -> None:
+    """Block until every submitted delivery has finished (tests)."""
+    _DELIVERIES.wait(timeout)

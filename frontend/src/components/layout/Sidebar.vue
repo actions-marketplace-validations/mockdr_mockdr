@@ -8,7 +8,7 @@ import {
   Flame, UsbIcon, Users, Activity, Shield,
   Webhook, ScrollText, Database, DatabaseBackup, Gauge, Radio, Play, Crosshair, Briefcase, Tag,
   AlertTriangle, Target, Bug, FileCheck, ShieldOff,
-  Search, Zap, ChevronDown, Terminal, Hash,
+  Search, Zap, ChevronDown, Terminal,
   Mail, FileText, Key, Clock, Smartphone, Package, RefreshCw, Settings,
 } from 'lucide-vue-next'
 
@@ -17,6 +17,9 @@ interface NavLink { divider?: false; label: string; path: string; icon: Componen
 type NavItem = NavDivider | NavLink
 
 const route = useRoute()
+
+// Injected from package.json at build time — see vite.config.ts `define`.
+const appVersion = __APP_VERSION__
 
 /** Tracks which collapsible sections are open.  Vendor sections start collapsed. */
 const openSections = ref<Set<string>>(new Set(['core', 'policy', 'security', 'management', 'devtools']))
@@ -76,8 +79,6 @@ const navItems: NavItem[] = [
   { label: 'Dashboard', path: '/crowdstrike', icon: LayoutDashboard, group: 'cs' },
   { label: 'Hosts', path: '/crowdstrike/hosts', icon: Monitor, group: 'cs' },
   { label: 'Detections', path: '/crowdstrike/detections', icon: ShieldAlert, group: 'cs' },
-  { label: 'Incidents', path: '/crowdstrike/incidents', icon: AlertTriangle, group: 'cs' },
-  { label: 'Cases', path: '/crowdstrike/cases', icon: Briefcase, group: 'cs' },
 
   // ── Microsoft Defender ────────────────────────────────────────────────────
   { divider: true, label: 'MICROSOFT DEFENDER', collapsible: true, key: 'mde' },
@@ -103,7 +104,6 @@ const navItems: NavItem[] = [
   { label: 'Alerts', path: '/cortex-xdr/alerts', icon: ShieldAlert, group: 'xdr' },
   { label: 'Endpoints', path: '/cortex-xdr/endpoints', icon: Monitor, group: 'xdr' },
   { label: 'Scripts', path: '/cortex-xdr/scripts', icon: Terminal, group: 'xdr' },
-  { label: 'Hash Exceptions', path: '/cortex-xdr/hash-exceptions', icon: Hash, group: 'xdr' },
 
   // ── Splunk SIEM ───────────────────────────────────────────────────────────
   { divider: true, label: 'SPLUNK SIEM', collapsible: true, key: 'splunk' },
@@ -177,16 +177,16 @@ const sections = computed(() => {
 </script>
 
 <template>
-  <aside class="w-56 bg-s1-sidebar flex flex-col flex-shrink-0 border-r border-s1-border">
+  <aside class="w-56 bg-s1-sidebar flex flex-col shrink-0 border-r border-s1-border">
     <!-- Logo -->
     <div class="px-4 py-5 border-b border-s1-border">
       <div class="flex items-center gap-2">
-        <div class="w-7 h-7 rounded bg-s1-primary flex items-center justify-center">
+        <div class="w-7 h-7 rounded-sm bg-s1-primary flex items-center justify-center">
           <Shield class="w-4 h-4 text-white" />
         </div>
         <div>
           <div class="text-s1-text text-sm font-bold leading-tight">mockdr</div>
-          <div class="text-s1-muted text-[10px]">7 platforms</div>
+          <div class="text-s1-muted text-[10px]">8 platforms</div>
         </div>
       </div>
     </div>
@@ -228,7 +228,7 @@ const sections = computed(() => {
               ? 'bg-s1-primary/15 text-s1-primary font-medium'
               : 'text-s1-subtle hover:text-s1-text hover:bg-s1-hover'"
           >
-            <component :is="item.icon" class="w-3.5 h-3.5 flex-shrink-0" />
+            <component :is="item.icon" class="w-3.5 h-3.5 shrink-0" />
             {{ item.label }}
           </RouterLink>
         </div>
@@ -237,7 +237,7 @@ const sections = computed(() => {
 
     <!-- Footer -->
     <div class="p-3 border-t border-s1-border">
-      <div class="text-[10px] text-s1-muted text-center">mockdr v2.1.0</div>
+      <div class="text-[10px] text-s1-muted text-center">mockdr v{{ appVersion }}</div>
     </div>
   </aside>
 </template>

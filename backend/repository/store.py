@@ -9,6 +9,23 @@ import collections
 import threading
 from typing import Any
 
+#: Collections written per request, and the most records each keeps.
+#: Dicts are insertion-ordered, so eviction is oldest-first.
+CAPS: dict[str, int] = {
+    "splunk_events": 100_000,
+    "splunk_notables": 20_000,
+    "splunk_search_jobs": 5_000,
+    "splunk_sessions": 5_000,
+    "es_documents": 100_000,
+    "es_indices": 1_000,
+    "es_search_contexts": 1_000,
+    "agent_uploads": 200,
+    "cs_oauth_tokens": 5_000,
+    "mde_oauth_tokens": 5_000,
+    "graph_oauth_tokens": 5_000,
+    "sentinel_oauth_tokens": 5_000,
+}
+
 
 class InMemoryStore:
     """Thread-safe in-memory key-value store organised into named collections."""
@@ -56,6 +73,19 @@ class InMemoryStore:
             "es_endpoints": {},
             "es_rules": {},
             "es_alerts": {},
+            # Documents written through the Elasticsearch index API, keyed
+            # "{index}:{id}". POST _doc used to acknowledge a write it never
+            # performed, so the document was absent on the very next read.
+            "es_documents": {},
+            # Indices a client created through `PUT /{index}`, and how many
+            # documents each holds. Without the registry a created index
+            # answered 404 on the very next search, and a written document
+            # was readable by id but invisible to a search.
+            "es_indices": {},
+            # Scrolls and points in time a client opened, so a fetch can page
+            # past the first hits. Capped: a client that opens one per poll
+            # and never closes it must not grow the process until it dies.
+            "es_search_contexts": {},
             "es_cases": {},
             "es_case_comments": {},
             "es_exception_lists": {},
@@ -82,6 +112,8 @@ class InMemoryStore:
             "xdr_audit_logs": {},
             "xdr_distributions": {},
             "xdr_api_keys": {},
+            "system_config": {},
+            "xdr_users": {},
             "xdr_hash_exceptions": {},
             "xdr_xql_queries": {},
             # ── Splunk SIEM collections ─────────────────────────────────────
@@ -150,7 +182,6 @@ class InMemoryStore:
             "graph_security_alerts": {},
             "graph_security_incidents": {},
             "graph_secure_scores": {},
-            "graph_ti_indicators": {},
             # M365 Productivity
             "graph_mail_messages": {},          # keyed by "{user_id}:{message_id}"
             "graph_mail_folders": {},           # keyed by "{user_id}:{folder_id}"
@@ -168,7 +199,10 @@ class InMemoryStore:
             # Service Health
             "graph_service_health": {},
             # ── Cross-EDR identity mapping ───────────────────────────────────
-            "edr_id_map": {},  # keyed by s1_agent_id → {cs_device_id, mde_machine_id}
+            # Keyed by s1_agent_id → {cs_device_id, mde_machine_id, ...};
+            # the Graph user seeder also adds entries keyed by Graph user id,
+            # so a lookup here may be either.
+            "edr_id_map": {},
         }
         # newest-first ordered IDs
         self._activity_order: collections.deque[str] = collections.deque(maxlen=10000)
@@ -205,10 +239,30 @@ class InMemoryStore:
         with self._lock:
             return list(self._collections[collection].values())
 
-    def save(self, collection: str, id: str, record: Any) -> None:
-        """Persist a record under the given ID in the named collection."""
+    def get_all_with_keys(self, collection: str) -> dict[str, Any]:
+        """Return the named collection as a ``{key: record}`` mapping.
+
+        Needed for collections whose records carry no identifier of their own —
+        membership lists and lookup tables — where the key would otherwise be
+        lost. The same live-reference caveat as :meth:`get_all` applies.
+        """
         with self._lock:
-            self._collections[collection][id] = record
+            return dict(self._collections[collection])
+
+    def save(self, collection: str, id: str, record: Any) -> None:
+        """Persist a record under the given ID in the named collection.
+
+        Collections that grow with traffic rather than with seed data are
+        capped (``CAPS``): past the cap, the oldest record is dropped so a
+        client that polls for a token per request cannot grow the process
+        until it dies.
+        """
+        with self._lock:
+            records = self._collections[collection]
+            cap = CAPS.get(collection)
+            if cap is not None and id not in records and len(records) >= cap:
+                records.pop(next(iter(records)))
+            records[id] = record
             self._notify()
 
     def delete(self, collection: str, id: str) -> bool:
@@ -237,10 +291,23 @@ class InMemoryStore:
     # ── Activity append (newest-first) ───────────────────────────────────────
 
     def append_activity(self, id: str, record: Any) -> None:
-        """Append an activity record, maintaining newest-first ordering."""
+        """Append an activity record, maintaining newest-first ordering.
+
+        The order deque is bounded, so appending past its limit drops the
+        oldest ID. That record is deleted along with it — leaving it behind
+        would make ``count()`` and ``list_activities()`` disagree for the rest
+        of the process's life.
+        """
         with self._lock:
             self._collections["activities"][id] = record
+            evicted = (
+                self._activity_order[-1]
+                if len(self._activity_order) == self._activity_order.maxlen
+                else None
+            )
             self._activity_order.appendleft(id)
+            if evicted is not None and evicted != id:
+                self._collections["activities"].pop(evicted, None)
             self._notify()
 
     def list_activities(self) -> list[Any]:

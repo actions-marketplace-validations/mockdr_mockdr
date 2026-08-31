@@ -3,22 +3,25 @@
 Reads entities from all 5 EDR vendor repositories and creates Splunk events
 with the correct sourcetypes and field schemas.
 """
+
 from __future__ import annotations
 
 import json
-import random
-import uuid
 from dataclasses import asdict
 
+from application.splunk import edr_shapes as shapes
 from domain.splunk.notable_event import NotableEvent
 from domain.splunk.splunk_event import SplunkEvent
 from repository.splunk.notable_event_repo import notable_event_repo
 from repository.splunk.splunk_event_repo import splunk_event_repo
 from repository.splunk.splunk_index_repo import splunk_index_repo
 from repository.store import store
+from utils.event_time import record_time
+from utils.id_gen import new_hex, new_uuid
 
-# Fixed reference epoch for deterministic seed data (2023-11-14T22:13:20Z)
-_SEED_EPOCH = 1700000000.0
+# An event is indexed at its record's own time (utils.event_time). A fixed
+# epoch here once dated every bridge event in 2023, so ``earliest=-24h``
+# found nothing a client would expect.
 
 
 def seed_edr_events() -> None:
@@ -32,18 +35,21 @@ def seed_edr_events() -> None:
 
 
 def _seed_s1_events() -> None:
-    """Generate Splunk events from SentinelOne entities."""
+    """Generate Splunk events from SentinelOne entities, as the SentinelOne App indexes them."""
     # Threats → sentinelone:channel:threats
     threats = store.get_all("threats")
     for threat in threats:
         d = asdict(threat) if hasattr(threat, "__dataclass_fields__") else threat.__dict__.copy()
-        event_time = _SEED_EPOCH - random.uniform(0, 86400 * 7)
-        _save_event("sentinelone", "sentinelone:channel:threats", "sentinelone:api", d, event_time)
+        d = shapes.s1_threat(d)
+        event_time = record_time(d, "threatInfo.createdAt", "threatInfo.identifiedAt")
+        _save_event(shapes.S1_INDEX, shapes.S1_THREATS, shapes.S1_SOURCE, d, event_time)
 
         # Generate notable for malicious/suspicious threats
         threat_info = d.get("threatInfo", {})
         agent_info = d.get("agentDetectionInfo", {})
-        confidence = str(threat_info.get("confidenceLevel", threat_info.get("classification", ""))).lower()
+        confidence = str(
+            threat_info.get("confidenceLevel", threat_info.get("classification", ""))
+        ).lower()
         if confidence in ("malicious", "suspicious"):
             _save_notable(
                 rule_name="SentinelOne - Threat Detected",
@@ -52,9 +58,9 @@ def _seed_s1_events() -> None:
                 dest=str(agent_info.get("computerName", agent_info.get("agentComputerName", ""))),
                 user=str(threat_info.get("processUser", d.get("username", ""))),
                 description=f"Threat: {threat_info.get('threatName', threat_info.get('classification', 'Unknown'))} "
-                            f"on {agent_info.get('computerName', agent_info.get('agentComputerName', 'Unknown'))}",
-                drilldown_search=f'search index=sentinelone sourcetype=sentinelone:channel:threats '
-                                 f'id="{d.get("id", "")}"',
+                f"on {agent_info.get('computerName', agent_info.get('agentComputerName', 'Unknown'))}",
+                drilldown_search=f"search index=sentinelone sourcetype=sentinelone:channel:threats "
+                f'id="{d.get("id", "")}"',
                 edr_vendor="sentinelone",
                 edr_entity_id=str(d.get("id", "")),
                 event_time=event_time,
@@ -64,88 +70,59 @@ def _seed_s1_events() -> None:
     agents = store.get_all("agents")
     for agent in agents:
         d = asdict(agent) if hasattr(agent, "__dataclass_fields__") else agent.__dict__.copy()
-        event_time = _SEED_EPOCH - random.uniform(0, 86400 * 3)
-        _save_event("sentinelone", "sentinelone:channel:agents", "sentinelone:api", d, event_time)
+        event_time = record_time(d, "lastActiveDate", "updatedAt", window=86400 * 3)
+        _save_event(
+            shapes.S1_INDEX, shapes.S1_AGENTS, shapes.S1_SOURCE, shapes.s1_agent(d), event_time
+        )
 
-    # Activities → sentinelone:channel:activities (sample)
-    activities = store.get_all("activities")
-    for activity in activities[:20]:
-        d = asdict(activity) if hasattr(activity, "__dataclass_fields__") else activity.__dict__.copy()
-        event_time = _SEED_EPOCH - random.uniform(0, 86400)
-        _save_event("sentinelone", "sentinelone:channel:activities", "sentinelone:api", d, event_time)
+    # Activities are bridged live by activity_repo (ADR-009) as the seeders
+    # create them; a second pass here wrote twenty of them twice.
 
 
 def _seed_cs_events() -> None:
-    """Generate Splunk events from CrowdStrike entities."""
-    detections = store.get_all("cs_detections")
-    for det in detections:
+    """Generate Splunk events from CrowdStrike entities, as Event Streams emits them."""
+    for det in store.get_all("cs_detections"):
         d = asdict(det) if hasattr(det, "__dataclass_fields__") else det.__dict__.copy()
-        event_time = _SEED_EPOCH - random.uniform(0, 86400 * 7)
-        cs_event = {
-            "metadata": {
-                "customerIDString": "3061c7ff3b634e22b38274d4b586558e",
-                "offset": int(event_time * 1000),
-                "eventType": "DetectionSummaryEvent",
-                "eventCreationTime": int(event_time * 1000),
-                "version": "1.0",
-            },
-            "event": {
-                "ProcessStartTime": int(event_time),
-                "ComputerName": d.get("hostname", d.get("device", {}).get("hostname", "")),
-                "UserName": d.get("user_name", ""),
-                "DetectName": d.get("detect_name", d.get("max_severity_displayname", "")),
-                "DetectDescription": d.get("detect_description", ""),
-                "Severity": d.get("max_severity", 3),
-                "SeverityName": d.get("max_severity_displayname", "Medium"),
-                "FileName": d.get("filename", ""),
-                "FilePath": d.get("filepath", ""),
-                "CommandLine": d.get("cmdline", ""),
-                "SHA256String": d.get("sha256", ""),
-                "MachineDomain": d.get("machine_domain", ""),
-                "FalconHostLink": f"https://falcon.crowdstrike.com/activity/detections/detail/{d.get('detection_id', '')}",
-            },
-        }
-        _save_event("crowdstrike", "CrowdStrike:Event:Streams:JSON", "CrowdStrike:Event:Streams", cs_event, event_time)
+        event_time = record_time(d, "created_timestamp", "first_behavior")
+        cs_event = shapes.cs_detection(d, event_time)
+        _save_event(shapes.CS_INDEX, shapes.CS_SOURCETYPE, shapes.CS_SOURCE, cs_event, event_time)
 
-        severity = d.get("max_severity", 0)
-        if isinstance(severity, int) and severity >= 3:
+        severity = cs_event["event"]["Severity"]
+        if isinstance(severity, int) and severity >= 50:
             _save_notable(
                 rule_name="CrowdStrike - Detection Alert",
                 rule_title="CrowdStrike Detection Alert",
-                severity="critical" if severity >= 5 else "high" if severity >= 4 else "medium",
-                dest=d.get("hostname", d.get("device", {}).get("hostname", "")),
-                user=d.get("user_name", ""),
-                description=f"CS Detection: {d.get('detect_name', 'Unknown')}",
-                drilldown_search='search index=crowdstrike sourcetype="CrowdStrike:Event:Streams:JSON"',
+                severity=shapes.cs_notable_severity(severity),
+                dest=cs_event["event"]["Hostname"],
+                user=cs_event["event"]["UserName"],
+                description=f"CS Detection: {cs_event['event']['Name'] or 'Unknown'}",
+                drilldown_search=f'search index=crowdstrike sourcetype="{shapes.CS_SOURCETYPE}" '
+                f'event.CompositeId="{cs_event["event"]["CompositeId"]}"',
                 edr_vendor="crowdstrike",
-                edr_entity_id=str(d.get("detection_id", "")),
+                edr_entity_id=str(cs_event["event"]["CompositeId"]),
                 event_time=event_time,
             )
 
-    incidents = store.get_all("cs_incidents")
-    for inc in incidents:
+    for inc in store.get_all("cs_incidents"):
         d = asdict(inc) if hasattr(inc, "__dataclass_fields__") else inc.__dict__.copy()
-        event_time = _SEED_EPOCH - random.uniform(0, 86400 * 7)
-        cs_event = {
-            "metadata": {
-                "customerIDString": "3061c7ff3b634e22b38274d4b586558e",
-                "offset": int(event_time * 1000),
-                "eventType": "IncidentSummaryEvent",
-                "eventCreationTime": int(event_time * 1000),
-                "version": "1.0",
-            },
-            "event": d,
-        }
-        _save_event("crowdstrike", "CrowdStrike:Event:Streams:JSON", "CrowdStrike:Event:Streams", cs_event, event_time)
+        event_time = record_time(d, "start", "created")
+        _save_event(
+            shapes.CS_INDEX,
+            shapes.CS_SOURCETYPE,
+            shapes.CS_SOURCE,
+            shapes.cs_incident(d, event_time),
+            event_time,
+        )
 
 
 def _seed_mde_events() -> None:
-    """Generate Splunk events from MDE entities."""
+    """Generate Splunk events from MDE entities, as the Microsoft Security add-on indexes them."""
     alerts = store.get_all("mde_alerts")
     for alert in alerts:
         d = asdict(alert) if hasattr(alert, "__dataclass_fields__") else alert.__dict__.copy()
-        event_time = _SEED_EPOCH - random.uniform(0, 86400 * 7)
-        _save_event("msdefender", "ms:defender:endpoint:alerts", "ms:defender:endpoint", d, event_time)
+        d = shapes.mde_alert(d)
+        event_time = record_time(d, "alertCreationTime", "firstEventTime")
+        _save_event(shapes.MDE_INDEX, shapes.MDE_ALERTS, shapes.MDE_SOURCE, d, event_time)
 
         severity = str(d.get("severity", "")).lower()
         if severity in ("medium", "high", "critical"):
@@ -153,20 +130,27 @@ def _seed_mde_events() -> None:
                 rule_name="Microsoft Defender - Endpoint Alert",
                 rule_title="Microsoft Defender Endpoint Alert",
                 severity=severity,
-                dest=str(d.get("computerDnsName", d.get("machine_id", ""))),
-                user=str(d.get("user_name", "")),
-                description=f"MDE Alert: {d.get('title', d.get('alert_name', 'Unknown'))}",
-                drilldown_search='search index=msdefender sourcetype="ms:defender:endpoint:alerts"',
+                dest=str(d.get("computerDnsName", "")),
+                user=str((d.get("relatedUser") or {}).get("userName", "")),
+                description=f"MDE Alert: {d.get('title', 'Unknown')}",
+                drilldown_search=f'search index=msdefender sourcetype="{shapes.MDE_ALERTS}" '
+                f'id="{d.get("id", "")}"',
                 edr_vendor="msdefender",
-                edr_entity_id=str(d.get("alertId", d.get("id", ""))),
+                edr_entity_id=str(d.get("id", "")),
                 event_time=event_time,
             )
 
     machines = store.get_all("mde_machines")
     for machine in machines:
         d = asdict(machine) if hasattr(machine, "__dataclass_fields__") else machine.__dict__.copy()
-        event_time = _SEED_EPOCH - random.uniform(0, 86400 * 3)
-        _save_event("msdefender", "ms:defender:endpoint:machines", "ms:defender:endpoint", d, event_time)
+        event_time = record_time(d, "lastSeen", window=86400 * 3)
+        _save_event(
+            shapes.MDE_INDEX,
+            shapes.MDE_MACHINES,
+            shapes.MDE_SOURCE,
+            shapes.mde_machine(d),
+            event_time,
+        )
 
 
 def _seed_es_events() -> None:
@@ -174,13 +158,17 @@ def _seed_es_events() -> None:
     alerts = store.get_all("es_alerts")
     for alert in alerts:
         d = asdict(alert) if hasattr(alert, "__dataclass_fields__") else alert.__dict__.copy()
-        event_time = _SEED_EPOCH - random.uniform(0, 86400 * 7)
-        _save_event("elastic_security", "elastic:security:alerts", "elastic:security", d, event_time)
+        event_time = record_time(d, "@timestamp", "kibana.alert.start", "timestamp")
+        _save_event(
+            "elastic_security", "elastic:security:alerts", "elastic:security", d, event_time
+        )
 
         _save_notable(
             rule_name="Elastic Security - Detection Rule Alert",
             rule_title="Elastic Security Detection Rule Alert",
-            severity=str(d.get("severity", d.get("signal", {}).get("rule", {}).get("severity", "medium"))).lower(),
+            severity=str(
+                d.get("severity", d.get("signal", {}).get("rule", {}).get("severity", "medium"))
+            ).lower(),
             dest=str(d.get("host_name", "")),
             user=str(d.get("user_name", "")),
             description=f"Elastic Alert: {d.get('rule_name', d.get('signal', {}).get('rule', {}).get('name', 'Unknown'))}",
@@ -193,17 +181,20 @@ def _seed_es_events() -> None:
     endpoints = store.get_all("es_endpoints")
     for ep in endpoints:
         d = asdict(ep) if hasattr(ep, "__dataclass_fields__") else ep.__dict__.copy()
-        event_time = _SEED_EPOCH - random.uniform(0, 86400 * 3)
-        _save_event("elastic_security", "elastic:security:endpoints", "elastic:security", d, event_time)
+        event_time = record_time(d, "last_checkin", "@timestamp", window=86400 * 3)
+        _save_event(
+            "elastic_security", "elastic:security:endpoints", "elastic:security", d, event_time
+        )
 
 
 def _seed_xdr_events() -> None:
-    """Generate Splunk events from Cortex XDR entities."""
+    """Generate Splunk events from Cortex XDR entities, as the Palo Alto Networks add-on indexes them."""
     incidents = store.get_all("xdr_incidents")
     for inc in incidents:
         d = asdict(inc) if hasattr(inc, "__dataclass_fields__") else inc.__dict__.copy()
-        event_time = _SEED_EPOCH - random.uniform(0, 86400 * 7)
-        _save_event("cortex_xdr", "pan:xdr:incidents", "pan:xdr", d, event_time)
+        d = shapes.xdr_incident(d)
+        event_time = record_time(d, "creation_time")
+        _save_event(shapes.XDR_INDEX, shapes.XDR_INCIDENTS, shapes.XDR_SOURCE, d, event_time)
 
         _save_notable(
             rule_name="Cortex XDR - Incident Created",
@@ -212,7 +203,8 @@ def _seed_xdr_events() -> None:
             dest=", ".join(d.get("hosts", [])[:3]) if isinstance(d.get("hosts"), list) else "",
             user=", ".join(d.get("users", [])[:3]) if isinstance(d.get("users"), list) else "",
             description=f"XDR Incident: {d.get('description', 'Unknown')}",
-            drilldown_search='search index=cortex_xdr sourcetype="pan:xdr:incidents"',
+            drilldown_search=f'search index=cortex_xdr sourcetype="{shapes.XDR_INCIDENTS}" '
+            f'incident_id="{d.get("incident_id", "")}"',
             edr_vendor="cortex_xdr",
             edr_entity_id=str(d.get("incident_id", "")),
             event_time=event_time,
@@ -221,17 +213,26 @@ def _seed_xdr_events() -> None:
     alerts = store.get_all("xdr_alerts")
     for alert in alerts:
         d = asdict(alert) if hasattr(alert, "__dataclass_fields__") else alert.__dict__.copy()
-        event_time = _SEED_EPOCH - random.uniform(0, 86400 * 7)
-        _save_event("cortex_xdr", "pan:xdr:alerts", "pan:xdr", d, event_time)
+        event_time = record_time(d, "detection_timestamp", "local_insert_ts")
+        _save_event(
+            shapes.XDR_INDEX, shapes.XDR_ALERTS, shapes.XDR_SOURCE, shapes.xdr_alert(d), event_time
+        )
 
     endpoints = store.get_all("xdr_endpoints")
     for ep in endpoints:
         d = asdict(ep) if hasattr(ep, "__dataclass_fields__") else ep.__dict__.copy()
-        event_time = _SEED_EPOCH - random.uniform(0, 86400 * 3)
-        _save_event("cortex_xdr", "pan:xdr:endpoints", "pan:xdr", d, event_time)
+        event_time = record_time(d, "last_seen", window=86400 * 3)
+        _save_event(
+            shapes.XDR_INDEX,
+            shapes.XDR_ENDPOINTS,
+            shapes.XDR_SOURCE,
+            shapes.xdr_endpoint(d),
+            event_time,
+        )
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
+
 
 def _save_event(index: str, sourcetype: str, source: str, payload: dict, event_time: float) -> None:
     """Create and persist a Splunk event."""
@@ -245,7 +246,7 @@ def _save_event(index: str, sourcetype: str, source: str, payload: dict, event_t
             fields[key] = value
 
     event = SplunkEvent(
-        id=str(uuid.uuid4()),
+        id=str(new_uuid()),
         index=index,
         sourcetype=sourcetype,
         source=source,
@@ -270,13 +271,13 @@ def _save_notable(
     event_time: float,
 ) -> None:
     """Create and persist an ES notable event."""
-    event_id = f"{uuid.uuid4().hex[:12]}@@notable@@{uuid.uuid4().hex[:12]}"
+    event_id = f"{new_hex()[:12]}@@notable@@{new_hex()[:12]}"
     time_str = str(event_time)
     notable = NotableEvent(
         event_id=event_id,
         rule_name=rule_name,
         rule_title=rule_title,
-        rule_id=str(uuid.uuid4()),
+        rule_id=str(new_uuid()),
         search_name=rule_name,
         security_domain="endpoint",
         severity=severity,

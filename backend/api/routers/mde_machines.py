@@ -40,14 +40,15 @@ def software_inventory_export(
 @router.get("/api/machines")
 def list_machines(
     filter_str: str = Query(None, alias="$filter"),
-    top: int = Query(50, alias="$top", le=1000),
-    skip: int = Query(0, alias="$skip"),
+    top: int = Query(50, alias="$top", ge=1, le=1000),
+    skip: int = Query(0, alias="$skip", ge=0),
     orderby: str = Query(None, alias="$orderby"),
     select: str = Query(None, alias="$select"),
+    count: bool = Query(False, alias="$count"),
     _: dict = Depends(require_mde_auth),
 ) -> dict:
     """List all machines with optional OData query parameters."""
-    return machine_queries.list_machines(filter_str, top, skip, orderby, select)
+    return machine_queries.list_machines(filter_str, top, skip, orderby, select, count)
 
 
 @router.get("/api/machines/{machine_id}")
@@ -60,7 +61,33 @@ def get_machine(
     if result is None:
         raise HTTPException(
             status_code=404,
-            detail=build_mde_error_response("NotFound", f"Machine {machine_id} not found"),
+            detail=build_mde_error_response("ResourceNotFound", f"Machine {machine_id} not found"),
+        )
+    return result
+
+
+@router.patch("/api/machines/{machine_id}")
+def update_machine(
+    machine_id: str,
+    body: dict,
+    _: dict = Depends(require_mde_write),
+) -> dict:
+    """Set a machine's tags or its device value.
+
+    MDE documents this call on the same path the GET above serves; mockdr
+    answered 405 to it while serving the six action routes below.
+    """
+    try:
+        result = machine_commands.update_machine(machine_id, body)
+    except machine_commands.InvalidMachineUpdateError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=build_mde_error_response("BadRequest", str(exc)),
+        ) from exc
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail=build_mde_error_response("ResourceNotFound", f"Machine {machine_id} not found"),
         )
     return result
 
@@ -78,7 +105,7 @@ def get_machine_logon_users(
     if result is None:
         raise HTTPException(
             status_code=404,
-            detail=build_mde_error_response("NotFound", f"Machine {machine_id} not found"),
+            detail=build_mde_error_response("ResourceNotFound", f"Machine {machine_id} not found"),
         )
     return result
 
@@ -93,7 +120,7 @@ def get_machine_alerts(
     if result is None:
         raise HTTPException(
             status_code=404,
-            detail=build_mde_error_response("NotFound", f"Machine {machine_id} not found"),
+            detail=build_mde_error_response("ResourceNotFound", f"Machine {machine_id} not found"),
         )
     return result
 
@@ -108,7 +135,7 @@ def get_machine_software(
     if result is None:
         raise HTTPException(
             status_code=404,
-            detail=build_mde_error_response("NotFound", f"Machine {machine_id} not found"),
+            detail=build_mde_error_response("ResourceNotFound", f"Machine {machine_id} not found"),
         )
     return result
 
@@ -123,7 +150,7 @@ def get_machine_vulnerabilities(
     if result is None:
         raise HTTPException(
             status_code=404,
-            detail=build_mde_error_response("NotFound", f"Machine {machine_id} not found"),
+            detail=build_mde_error_response("ResourceNotFound", f"Machine {machine_id} not found"),
         )
     return result
 
@@ -138,7 +165,7 @@ def get_machine_recommendations(
     if result is None:
         raise HTTPException(
             status_code=404,
-            detail=build_mde_error_response("NotFound", f"Machine {machine_id} not found"),
+            detail=build_mde_error_response("ResourceNotFound", f"Machine {machine_id} not found"),
         )
     return result
 
@@ -157,7 +184,7 @@ def isolate_machine(
     if result is None:
         raise HTTPException(
             status_code=404,
-            detail=build_mde_error_response("NotFound", f"Machine {machine_id} not found"),
+            detail=build_mde_error_response("ResourceNotFound", f"Machine {machine_id} not found"),
         )
     return result
 
@@ -173,7 +200,7 @@ def unisolate_machine(
     if result is None:
         raise HTTPException(
             status_code=404,
-            detail=build_mde_error_response("NotFound", f"Machine {machine_id} not found"),
+            detail=build_mde_error_response("ResourceNotFound", f"Machine {machine_id} not found"),
         )
     return result
 
@@ -189,7 +216,7 @@ def run_av_scan(
     if result is None:
         raise HTTPException(
             status_code=404,
-            detail=build_mde_error_response("NotFound", f"Machine {machine_id} not found"),
+            detail=build_mde_error_response("ResourceNotFound", f"Machine {machine_id} not found"),
         )
     return result
 
@@ -205,7 +232,7 @@ def restrict_code_execution(
     if result is None:
         raise HTTPException(
             status_code=404,
-            detail=build_mde_error_response("NotFound", f"Machine {machine_id} not found"),
+            detail=build_mde_error_response("ResourceNotFound", f"Machine {machine_id} not found"),
         )
     return result
 
@@ -221,7 +248,7 @@ def unrestrict_code_execution(
     if result is None:
         raise HTTPException(
             status_code=404,
-            detail=build_mde_error_response("NotFound", f"Machine {machine_id} not found"),
+            detail=build_mde_error_response("ResourceNotFound", f"Machine {machine_id} not found"),
         )
     return result
 
@@ -237,7 +264,7 @@ def collect_investigation_package(
     if result is None:
         raise HTTPException(
             status_code=404,
-            detail=build_mde_error_response("NotFound", f"Machine {machine_id} not found"),
+            detail=build_mde_error_response("ResourceNotFound", f"Machine {machine_id} not found"),
         )
     return result
 
@@ -253,7 +280,7 @@ def offboard_machine(
     if result is None:
         raise HTTPException(
             status_code=404,
-            detail=build_mde_error_response("NotFound", f"Machine {machine_id} not found"),
+            detail=build_mde_error_response("ResourceNotFound", f"Machine {machine_id} not found"),
         )
     return result
 
@@ -269,6 +296,6 @@ def run_live_response(
     if result is None:
         raise HTTPException(
             status_code=404,
-            detail=build_mde_error_response("NotFound", f"Machine {machine_id} not found"),
+            detail=build_mde_error_response("ResourceNotFound", f"Machine {machine_id} not found"),
         )
     return result

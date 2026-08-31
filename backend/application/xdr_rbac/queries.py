@@ -1,59 +1,47 @@
 """Cortex XDR RBAC query handlers (read-only)."""
 from __future__ import annotations
 
-from utils.xdr_response import build_xdr_list_reply
+from infrastructure.seeders.xdr_rbac import XDR_USERS_COLLECTION
+from repository.store import store
+from utils.xdr_response import build_xdr_reply
 
 
 def get_users() -> dict:
-    """Return a synthetic list of XDR users.
+    """Return the tenant's user directory.
+
+    It was three canned role accounts while every incident was assigned to a
+    freshly invented name, so a client that read an incident's
+    `assigned_user_mail` and looked the person up here found nobody — every
+    time. The directory is seeded now, and incidents are assigned within it.
 
     Returns:
-        XDR list reply with canned user records.
+        XDR list reply with the tenant's users.
     """
-    users = [
-        {
-            "user_email": "admin@acmecorp.internal",
-            "user_first_name": "Admin",
-            "user_last_name": "User",
-            "role": "admin",
-            "status": "active",
-            "pretty_name": "Admin User",
-            "groups": ["XDR Admins"],
-        },
-        {
-            "user_email": "analyst@acmecorp.internal",
-            "user_first_name": "SOC",
-            "user_last_name": "Analyst",
-            "role": "analyst",
-            "status": "active",
-            "pretty_name": "SOC Analyst",
-            "groups": ["SOC Team"],
-        },
-        {
-            "user_email": "viewer@acmecorp.internal",
-            "user_first_name": "Viewer",
-            "user_last_name": "User",
-            "role": "viewer",
-            "status": "active",
-            "pretty_name": "Viewer User",
-            "groups": ["Read Only"],
-        },
-    ]
-    return build_xdr_list_reply(users, total_count=len(users))
+    return build_xdr_reply(list(store.get_all(XDR_USERS_COLLECTION)))
 
 
-def get_user_groups() -> dict:
-    """Return a synthetic list of XDR user groups.
+def get_user_groups(group_names: list[str] | None = None) -> dict:
+    """Return the user groups asked for, or all of them.
+
+    `request_data.group_names` is the one member this route documents, and
+    it was read by nothing: a client asking about one group was handed every
+    group, and could not tell that its question had been ignored.
+
+    Args:
+        group_names: The groups to describe, or None for all of them.
 
     Returns:
-        XDR list reply with canned group records.
+        XDR list reply with the matching group records.
     """
     groups = [
         {"group_name": "XDR Admins", "user_count": 1, "description": "Full access administrators"},
         {"group_name": "SOC Team", "user_count": 1, "description": "Security operations analysts"},
         {"group_name": "Read Only", "user_count": 1, "description": "Read-only viewers"},
     ]
-    return build_xdr_list_reply(groups, total_count=len(groups))
+    if group_names:
+        wanted = {str(name) for name in group_names}
+        groups = [g for g in groups if g["group_name"] in wanted]
+    return build_xdr_reply(groups)  # recorded: a bare list in reply
 
 
 def get_roles() -> dict:
@@ -82,4 +70,4 @@ def get_roles() -> dict:
             "permissions": ["read:*"],
         },
     ]
-    return build_xdr_list_reply(roles, total_count=len(roles))
+    return build_xdr_reply(roles)  # recorded: a bare list in reply

@@ -13,6 +13,9 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from fastapi import HTTPException
+
+from utils.graph_response import build_graph_error_response
 from utils.mde_odata import (
     apply_odata_filter,
     apply_odata_orderby,
@@ -21,6 +24,7 @@ from utils.mde_odata import (
 
 # Re-export so callers can import everything from one place
 __all__ = [
+    "select_fields",
     "apply_odata_filter",
     "apply_odata_orderby",
     "apply_odata_select",
@@ -29,12 +33,32 @@ __all__ = [
     "apply_odata_search",
 ]
 
+def select_fields(record: dict | None, select: str | None) -> dict | None:
+    """Project one resource through ``$select``.
+
+    The collection form of this is :func:`apply_odata_select`; a single
+    resource needs the same projection, and the ``@odata`` annotations
+    survive it because they describe the answer rather than the resource.
+    """
+    if record is None or not select or not select.strip():
+        return record
+    fields = {f.strip() for f in select.split(",") if f.strip()}
+    return {
+        key: value for key, value in record.items()
+        if key in fields or key.startswith("@")
+    }
+
+
 # ---------------------------------------------------------------------------
 # Lambda pre-processor
 # ---------------------------------------------------------------------------
 
+# The leading \b matters for more than tidiness: without it the engine retries
+# the match at every offset inside a long word run, and each retry scans to the
+# end — quadratic. A 32KB filter took 2.8s to reject, so a handful of concurrent
+# requests could stall a worker. Anchoring to a word start makes it linear.
 _LAMBDA_RE = re.compile(
-    r"(\w[\w/]*)/any\s*\(\s*(\w+)\s*:\s*\2/(\w+)\s+"
+    r"\b(\w[\w/]*)/any\s*\(\s*(\w+)\s*:\s*\2/(\w+)\s+"
     r"(eq|ne|gt|ge|lt|le)\s+"
     r"'([^']*)'\s*\)",
     re.IGNORECASE,
@@ -77,8 +101,10 @@ def _match_lambda_field(record: dict, field: str) -> Any:  # noqa: ANN401
     """Resolve a synthetic ``_lambda_collection_prop`` field.
 
     For example, ``_lambda_assignedLicenses_skuId`` iterates
-    ``record["assignedLicenses"]`` and collects all ``skuId`` values into a
-    single pipe-separated string so the standard eq/ne comparison works.
+    ``record["assignedLicenses"]`` and collects every ``skuId``. The values are
+    returned as a list so the comparison matches when *any* member matches —
+    joining them into one pipe-separated string meant the clause only ever
+    matched a record whose collection held exactly one item.
     """
     if not field.startswith("_lambda_"):
         return None
@@ -89,7 +115,7 @@ def _match_lambda_field(record: dict, field: str) -> Any:  # noqa: ANN401
     items = record.get(collection_name)
     if not isinstance(items, list):
         return None
-    return "|".join(str(item.get(prop, "")) for item in items if isinstance(item, dict))
+    return [str(item.get(prop, "")) for item in items if isinstance(item, dict)]
 
 
 def apply_graph_filter(records: list[dict], filter_str: str) -> list[dict]:
@@ -114,19 +140,24 @@ def apply_graph_filter(records: list[dict], filter_str: str) -> list[dict]:
     # Inject lambda field values into records temporarily
     has_lambda = "_lambda_" in processed
     if has_lambda:
+        # The synthetic field names come from the filter, not from the data:
+        # scanning the filter string again for every record re-ran the same
+        # regex once per document.
+        lambda_fields = sorted({m.group(0) for m in re.finditer(r"_lambda_\w+", processed)})
         for record in records:
-            for m in re.finditer(r"_lambda_\w+", processed):
-                lf = m.group(0)
+            for lf in lambda_fields:
                 record[lf] = _match_lambda_field(record, lf)
 
-    result = apply_odata_filter(records, processed)
-
-    # Clean up injected fields
-    if has_lambda:
-        for record in records:
-            for key in list(record.keys()):
-                if key.startswith("_lambda_"):
-                    del record[key]
+    # try/finally: a malformed filter now raises, and leaking the synthetic
+    # _lambda_* keys back to the caller would corrupt the records themselves.
+    try:
+        result = apply_odata_filter(records, processed)
+    finally:
+        if has_lambda:
+            for record in records:
+                for key in list(record.keys()):
+                    if key.startswith("_lambda_"):
+                        del record[key]
 
     return result
 
@@ -156,11 +187,20 @@ def apply_odata_count(
     count_requested = str(count_param).lower() in ("true", "1")
     if not count_requested:
         return None
-    # Graph API requires ConsistencyLevel: eventual for $count
-    if consistency_level and consistency_level.lower() == "eventual":
-        return len(records)
-    # For mock purposes, also return count even without the header
-    # (some integrations forget it, and being lenient is more useful)
+
+    # Graph rejects $count on directory objects unless the caller opts into
+    # eventual consistency. Answering anyway would let an integration ship a
+    # request that real Graph refuses.
+    if not consistency_level or consistency_level.lower() != "eventual":
+        raise HTTPException(
+            status_code=400,
+            detail=build_graph_error_response(
+                "Request_UnsupportedQuery",
+                "Request with $count is only supported with "
+                "ConsistencyLevel:eventual header.",
+            ),
+        )
+
     return len(records)
 
 

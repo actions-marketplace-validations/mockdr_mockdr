@@ -1,6 +1,7 @@
 """Unit tests for webhook retry logic and delivery log."""
 from __future__ import annotations
 
+import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -10,10 +11,18 @@ from application.webhooks.commands import (
     _deliver_with_retries,
     create_webhook,
     fire_event,
+    wait_for_deliveries,
 )
 from application.webhooks.delivery_log import DeliveryEntry, clear, list_entries, record
 from infrastructure.seed import generate_all
 from repository.webhook_repo import webhook_repo
+
+
+def _ok(status: int = 200) -> MagicMock:
+    """A response the sender treats as delivered."""
+    response = MagicMock()
+    response.status_code = status
+    return response
 
 
 @pytest.fixture(autouse=True)
@@ -97,6 +106,7 @@ class TestDeliverWithRetries:
     @patch("application.webhooks.commands.time.sleep")
     @patch("application.webhooks.commands.httpx.post")
     def test_success_on_first_attempt(self, mock_post: MagicMock, mock_sleep: MagicMock) -> None:
+        mock_post.return_value = _ok()
         sub_id = _make_sub(["threat.updated"])
         sub = webhook_repo.get(sub_id)
         _deliver_with_retries("threat.updated", sub, '{"id":"t1"}', {})
@@ -110,7 +120,8 @@ class TestDeliverWithRetries:
     @patch("application.webhooks.commands.time.sleep")
     @patch("application.webhooks.commands.httpx.post")
     def test_success_on_second_attempt(self, mock_post: MagicMock, mock_sleep: MagicMock) -> None:
-        mock_post.side_effect = [Exception("fail"), MagicMock()]
+        mock_post.return_value = _ok()
+        mock_post.side_effect = [Exception("fail"), _ok()]
         sub_id = _make_sub(["threat.updated"])
         sub = webhook_repo.get(sub_id)
         _deliver_with_retries("threat.updated", sub, '{"id":"t1"}', {})
@@ -126,7 +137,8 @@ class TestDeliverWithRetries:
     @patch("application.webhooks.commands.time.sleep")
     @patch("application.webhooks.commands.httpx.post")
     def test_success_on_third_attempt(self, mock_post: MagicMock, mock_sleep: MagicMock) -> None:
-        mock_post.side_effect = [Exception("fail1"), Exception("fail2"), MagicMock()]
+        mock_post.return_value = _ok()
+        mock_post.side_effect = [Exception("fail1"), Exception("fail2"), _ok()]
         sub_id = _make_sub(["threat.updated"])
         sub = webhook_repo.get(sub_id)
         _deliver_with_retries("threat.updated", sub, '{"id":"t1"}', {})
@@ -138,6 +150,7 @@ class TestDeliverWithRetries:
     @patch("application.webhooks.commands.time.sleep")
     @patch("application.webhooks.commands.httpx.post", side_effect=Exception("always fail"))
     def test_all_retries_exhausted(self, mock_post: MagicMock, mock_sleep: MagicMock) -> None:
+        mock_post.return_value = _ok()
         sub_id = _make_sub(["threat.updated"])
         sub = webhook_repo.get(sub_id)
         _deliver_with_retries("threat.updated", sub, '{"id":"t1"}', {})
@@ -151,6 +164,7 @@ class TestDeliverWithRetries:
     @patch("application.webhooks.commands.time.sleep")
     @patch("application.webhooks.commands.httpx.post", side_effect=Exception("fail"))
     def test_exponential_backoff_delays(self, mock_post: MagicMock, mock_sleep: MagicMock) -> None:
+        mock_post.return_value = _ok()
         sub_id = _make_sub(["threat.updated"])
         sub = webhook_repo.get(sub_id)
         _deliver_with_retries("threat.updated", sub, '{"id":"t1"}', {})
@@ -163,57 +177,77 @@ class TestDeliverWithRetries:
 
 
 class TestFireEventRetry:
-    """Tests for fire_event dispatching to background threads."""
+    """fire_event hands deliveries to the bounded pool and records each attempt."""
 
     @patch("application.webhooks.commands.time.sleep")
     @patch("application.webhooks.commands.httpx.post")
     def test_fire_event_records_delivery(self, mock_post: MagicMock, mock_sleep: MagicMock) -> None:
-        """fire_event should record delivery entries via background thread."""
+        mock_post.return_value = _ok()
         _make_sub(["threat.updated"])
-        # Patch threading.Thread to run target synchronously for test determinism
-        with patch("application.webhooks.commands.threading.Thread") as mock_thread:
-            mock_thread.return_value = MagicMock()
-            # Capture the target function and call it inline
-            def run_inline(**kwargs: object) -> MagicMock:
-                m = MagicMock()
-                m.start = lambda: kwargs["target"](*kwargs["args"])
-                return m
-            mock_thread.side_effect = run_inline
-
-            fire_event("threat.updated", {"id": "t1"})
+        fire_event("threat.updated", {"id": "t1"})
+        wait_for_deliveries()
         entries = list_entries()
         assert len(entries) == 1
         assert entries[0]["status"] == "success"
 
     @patch("application.webhooks.commands.time.sleep")
-    @patch("application.webhooks.commands.httpx.post", side_effect=Exception("fail"))
+    @patch("application.webhooks.commands.httpx.post", side_effect=Exception("down"))
     def test_fire_event_retries_on_failure(self, mock_post: MagicMock, mock_sleep: MagicMock) -> None:
         _make_sub(["threat.updated"])
-        with patch("application.webhooks.commands.threading.Thread") as mock_thread:
-            def run_inline(**kwargs: object) -> MagicMock:
-                m = MagicMock()
-                m.start = lambda: kwargs["target"](*kwargs["args"])
-                return m
-            mock_thread.side_effect = run_inline
-
-            fire_event("threat.updated", {"id": "t1"})
+        fire_event("threat.updated", {"id": "t1"})
+        wait_for_deliveries()
         assert mock_post.call_count == MAX_RETRIES
         entries = list_entries()
         assert len(entries) == MAX_RETRIES
         assert all(e["status"] == "failure" for e in entries)
 
     @patch("application.webhooks.commands.httpx.post")
-    def test_fire_event_spawns_daemon_thread(self, mock_post: MagicMock) -> None:
+    def test_fire_event_submits_one_delivery_per_subscription(self, mock_post: MagicMock) -> None:
+        mock_post.return_value = _ok()
         _make_sub(["threat.updated"])
-        with patch("application.webhooks.commands.threading.Thread") as mock_thread:
-            mock_thread.return_value = MagicMock()
+        _make_sub(["threat.updated"])
+        with patch("application.webhooks.commands._DELIVERIES.submit") as submit:
+            submit.return_value = MagicMock()
             fire_event("threat.updated", {"id": "t1"})
-            mock_thread.assert_called_once()
-            call_kwargs = mock_thread.call_args.kwargs
-            assert call_kwargs["daemon"] is True
+            assert submit.call_count == 2
+        wait_for_deliveries()
 
     @patch("application.webhooks.commands.httpx.post")
-    def test_fire_event_no_subs_no_thread(self, mock_post: MagicMock) -> None:
-        with patch("application.webhooks.commands.threading.Thread") as mock_thread:
+    def test_fire_event_no_subs_submits_nothing(self, mock_post: MagicMock) -> None:
+        with patch("application.webhooks.commands._DELIVERIES.submit") as submit:
             fire_event("threat.updated", {"id": "t1"})
-            mock_thread.assert_not_called()
+            submit.assert_not_called()
+
+    def test_delivery_threads_are_daemons(self) -> None:
+        """Shutdown never waits on a receiver."""
+        from application.webhooks.commands import _DELIVERIES
+
+        _DELIVERIES.submit(lambda: None)
+        wait_for_deliveries()
+        workers = [t for t in threading.enumerate() if t.name.startswith("webhook-")]
+        assert workers and all(t.daemon for t in workers)
+
+
+class TestReceiverStatus:
+    """A receiver's answer decides: 5xx is retried, 4xx is final, 2xx delivered."""
+
+    @patch("application.webhooks.commands.time.sleep")
+    @patch("application.webhooks.commands.httpx.post")
+    def test_5xx_is_retried_then_fails(self, mock_post: MagicMock, mock_sleep: MagicMock) -> None:
+        mock_post.return_value = _ok(503)
+        sub = webhook_repo.get(_make_sub(["threat.updated"]))
+        _deliver_with_retries("threat.updated", sub, "{}", {})
+        assert mock_post.call_count == 3
+        assert all(e["status"] == "failure" for e in list_entries())
+
+    @patch("application.webhooks.commands.time.sleep")
+    @patch("application.webhooks.commands.httpx.post")
+    def test_4xx_is_rejected_without_retry(self, mock_post: MagicMock, mock_sleep: MagicMock) -> None:
+        mock_post.return_value = _ok(404)
+        sub = webhook_repo.get(_make_sub(["threat.updated"]))
+        _deliver_with_retries("threat.updated", sub, "{}", {})
+        assert mock_post.call_count == 1
+        mock_sleep.assert_not_called()
+        entries = list_entries()
+        assert len(entries) == 1 and entries[0]["status"] == "failure"
+        assert "404" in entries[0]["error"]

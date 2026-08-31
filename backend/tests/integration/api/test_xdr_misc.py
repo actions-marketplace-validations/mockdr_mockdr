@@ -4,7 +4,6 @@ Covers healthcheck, tenant info, XQL queries, RBAC users/roles,
 audit logs, distributions, scripts, and IOC management.
 """
 import hashlib
-import hmac
 import secrets
 import time
 
@@ -20,8 +19,8 @@ def _xdr_headers(
     """Build valid XDR HMAC auth headers."""
     nonce = secrets.token_hex(32)
     timestamp = str(int(time.time() * 1000))
-    # HMAC-SHA256: key_secret as HMAC key, nonce:timestamp as message
-    auth_hash = hmac.new(key_secret.encode(), (nonce + ":" + timestamp).encode(), hashlib.sha256).hexdigest()
+    # Advanced auth: SHA-256 over key + nonce + timestamp, plainly concatenated
+    auth_hash = hashlib.sha256((key_secret + nonce + timestamp).encode()).hexdigest()
     return {
         "x-xdr-auth-id": key_id,
         "x-xdr-nonce": nonce,
@@ -240,32 +239,59 @@ class TestIocs:
 class TestTags:
     """Tests for XDR tag assignment endpoints."""
 
+    def _first_endpoint(self, client: TestClient) -> str:
+        listed = client.post(
+            f"{XDR_PREFIX}/endpoints/get_endpoint/",
+            json={"request_data": {"search_from": 0, "search_to": 1}},
+            headers=_xdr_headers(),
+        )
+        return str(listed.json()["reply"]["endpoints"][0]["endpoint_id"])
+
     def test_assign_tag(self, client: TestClient) -> None:
+        """The tag lands on the endpoint, and the reply is empty as Cortex's is."""
+        endpoint_id = self._first_endpoint(client)
         resp = client.post(
             f"{XDR_PREFIX}/tags/agents/assign/",
-            json={"request_data": {
-                "endpoint_ids": ["mock-endpoint-001"],
-                "tag": "VIP",
-            }},
+            json={
+                "context": {"lcaas_id": [endpoint_id]},
+                "request_data": {"filters": [], "tag": "VIP"},
+            },
             headers=_xdr_headers(),
         )
         assert resp.status_code == 200
-        reply = resp.json()["reply"]
-        assert reply["assigned_count"] == 1
-        assert reply["tag"] == "VIP"
+        assert resp.json()["reply"] == {}
+
+        after = client.post(
+            f"{XDR_PREFIX}/endpoints/get_endpoint/",
+            json={"request_data": {"filters": [
+                {"field": "endpoint_id_list", "operator": "in", "value": [endpoint_id]},
+            ]}},
+            headers=_xdr_headers(),
+        )
+        assert after.json()["reply"]["endpoints"][0]["endpointTags"] == "VIP"
 
     def test_remove_tag(self, client: TestClient) -> None:
-        resp = client.post(
-            f"{XDR_PREFIX}/tags/agents/remove/",
-            json={"request_data": {
-                "endpoint_ids": ["mock-endpoint-001"],
-                "tag": "VIP",
-            }},
+        """And removing it takes it off again."""
+        endpoint_id = self._first_endpoint(client)
+        body = {
+            "context": {"lcaas_id": [endpoint_id]},
+            "request_data": {"filters": [], "tag": "VIP"},
+        }
+        client.post(f"{XDR_PREFIX}/tags/agents/assign/", json=body,
+                    headers=_xdr_headers())
+        resp = client.post(f"{XDR_PREFIX}/tags/agents/remove/", json=body,
+                           headers=_xdr_headers())
+        assert resp.status_code == 200
+        assert resp.json()["reply"] == {}
+
+        after = client.post(
+            f"{XDR_PREFIX}/endpoints/get_endpoint/",
+            json={"request_data": {"filters": [
+                {"field": "endpoint_id_list", "operator": "in", "value": [endpoint_id]},
+            ]}},
             headers=_xdr_headers(),
         )
-        assert resp.status_code == 200
-        reply = resp.json()["reply"]
-        assert reply["removed_count"] == 1
+        assert after.json()["reply"]["endpoints"][0]["endpointTags"] == ""
 
 
 class TestAlertExclusions:
@@ -279,7 +305,9 @@ class TestAlertExclusions:
         )
         assert resp.status_code == 200
         reply = resp.json()["reply"]
-        assert "total_count" in reply
+        # recorded (XSOAR CoreIRApiModule): a bare list of ALERT_WHITELIST_* rows
+        assert isinstance(reply, list) and reply
+        assert "ALERT_WHITELIST_ID" in reply[0]
 
     def test_add_exclusion(self, client: TestClient) -> None:
         resp = client.post(
@@ -292,17 +320,16 @@ class TestAlertExclusions:
         )
         assert resp.status_code == 200
         reply = resp.json()["reply"]
-        assert "exclusion_id" in reply
-        assert reply["name"] == "Test Exclusion"
+        assert isinstance(reply["rule_id"], int)  # recorded: {"reply": {"rule_id": 42}}
 
     def test_delete_exclusion(self, client: TestClient) -> None:
         resp = client.post(
             f"{XDR_PREFIX}/alerts_exclusion/delete/",
-            json={"request_data": {"exclusion_id": "excl-001"}},
+            json={"request_data": {"alert_exclusion_id": 1}},  # the API names it so
             headers=_xdr_headers(),
         )
         assert resp.status_code == 200
-        assert resp.json()["reply"] is True
+        assert resp.json()["reply"] == {"rule_id": [1]}  # recorded: {"reply": {"rule_id": [42]}}
 
 
 class TestDeviceControl:
@@ -323,11 +350,24 @@ class TestQuarantineStatus:
     """Tests for quarantine status listing."""
 
     def test_get_quarantine_status(self, client: TestClient) -> None:
+        """The route answers about the files it was asked about.
+
+        `request_data.files` is what it is *for*, and the canned row it used
+        to answer with was somebody else's file.
+        """
         resp = client.post(
             f"{XDR_PREFIX}/quarantine/status/",
-            json={"request_data": {}},
+            json={"request_data": {"files": [{
+                "endpoint_id": "EP-1",
+                "file_hash": "b" * 64,
+                "file_path": "/tmp/sample.bin",
+            }]}},
             headers=_xdr_headers(),
         )
         assert resp.status_code == 200
         reply = resp.json()["reply"]
-        assert "total_count" in reply
+        # recorded: a bare list of {endpoint_id, file_hash, file_path, status}
+        assert isinstance(reply, list) and reply
+        assert set(reply[0]) == {"endpoint_id", "file_hash", "file_path", "status"}
+        assert reply[0]["endpoint_id"] == "EP-1"
+        assert reply[0]["file_path"] == "/tmp/sample.bin"

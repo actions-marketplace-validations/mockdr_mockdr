@@ -1,11 +1,12 @@
 """Microsoft Graph Teams endpoints."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
-from api.graph_auth import require_graph_auth
+from api.graph_auth import require_graph_auth, require_graph_write
 from application.graph.teams import queries as teams_queries
+from utils.vendor_errors import build_vendor_error
 
 router = APIRouter(tags=["Graph Teams"])
 
@@ -32,7 +33,7 @@ async def get_team(
         raise HTTPException(
             404,
             detail=build_graph_error_response(
-                "NotFound",
+                "Request_ResourceNotFound",
                 f"Team '{team_id}' not found",
             ),
         )
@@ -52,8 +53,8 @@ async def list_channels(
 async def list_channel_messages(
     team_id: str,
     channel_id: str,
-    top: int = Query(25, alias="$top", le=999),
-    skip: int = Query(0, alias="$skip"),
+    top: int = Query(25, alias="$top", ge=1, le=999),
+    skip: int = Query(0, alias="$skip", ge=0),
     _: dict = Depends(require_graph_auth),
 ) -> dict:
     """List messages in a channel."""
@@ -62,7 +63,10 @@ async def list_channel_messages(
     )
 
 
-@router.post("/v1.0/teams/{team_id}/channels/{channel_id}/messages")
+@router.post(
+    "/v1.0/teams/{team_id}/channels/{channel_id}/messages",
+    dependencies=[Depends(require_graph_write)],
+)
 async def post_channel_message(
     team_id: str,
     channel_id: str,
@@ -71,6 +75,12 @@ async def post_channel_message(
 ) -> JSONResponse:
     """Post a message to a channel."""
     body = await request.json()
+    if not isinstance(body, dict):
+        # A JSON null or array reached `.get` on the wrong type and 500ed.
+        raise HTTPException(
+            status_code=400,
+            detail=build_vendor_error("graph", 400, "Request body must be a JSON object"),
+        )
     result = teams_queries.post_channel_message(
         team_id=team_id, channel_id=channel_id, body=body,
     )

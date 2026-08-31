@@ -8,18 +8,78 @@ from faker import Faker
 from domain.graph.secure_score import GraphSecureScore
 from domain.graph.security_alert import GraphSecurityAlert
 from domain.graph.security_incident import GraphSecurityIncident
-from domain.graph.ti_indicator import GraphTiIndicator
+from domain.mde_alert import MdeAlert
 from infrastructure.seeders._shared import ago, rand_ago
 from infrastructure.seeders.graph.graph_shared import GRAPH_TENANT_ID, graph_uuid
 from repository.graph.secure_score_repo import graph_secure_score_repo
 from repository.graph.security_alert_repo import graph_security_alert_repo
 from repository.graph.security_incident_repo import graph_security_incident_repo
-from repository.graph.ti_indicator_repo import graph_ti_indicator_repo
 from repository.mde_alert_repo import mde_alert_repo
-from repository.mde_indicator_repo import mde_indicator_repo
-from repository.store import store
+from repository.mde_machine_repo import mde_machine_repo
 
 _MITRE_TECHNIQUES: list[str] = ["T1059", "T1053", "T1071", "T1082", "T1105"]
+
+#: Defender spells these in upper camel case and Graph in lower; the members
+#: are otherwise the same, and both lists come from
+#: `data/vendor-specs/graph_v1.0_csdl_types.json`.
+_GRAPH_HEALTH: dict[str, str] = {
+    "Active": "active", "Inactive": "inactive",
+    "ImpairedCommunication": "impairedCommunication",
+    "NoSensorData": "noSensorData",
+    "NoSensorDataImpairedCommunication": "noSensorDataImpairedCommunication",
+}
+_GRAPH_ONBOARDING: dict[str, str] = {
+    "Onboarded": "onboarded", "CanBeOnboarded": "canBeOnboarded",
+    "Unsupported": "unsupported", "InsufficientInfo": "insufficientInfo",
+}
+_GRAPH_RISK: dict[str, str] = {
+    "None": "none", "Informational": "informational", "Low": "low",
+    "Medium": "medium", "High": "high",
+}
+
+
+def _device_evidence(mde_alert: MdeAlert, created: str) -> dict:
+    """One `microsoft.graph.security.deviceEvidence` for an alert's host.
+
+    Built from the Defender machine the alert names, so the two products'
+    views of one host agree and the reference resolves — `mdeDeviceId` is
+    exactly the machine id Defender serves.
+    """
+    machine = mde_machine_repo.get(mde_alert.machineId)
+    evidence: dict = {
+        "@odata.type": "#microsoft.graph.security.deviceEvidence",
+        "createdDateTime": created,
+        "verdict": "unknown",
+        "remediationStatus": "none",
+        "remediationStatusDetails": None,
+        "roles": ["compromised"],
+        "detailedRoles": [],
+        "tags": [],
+        "mdeDeviceId": mde_alert.machineId,
+        "azureAdDeviceId": getattr(machine, "aadDeviceId", "") or None,
+        "deviceDnsName": getattr(machine, "computerDnsName", "") or None,
+        "hostName": (getattr(machine, "computerDnsName", "") or "").split(".")[0] or None,
+        "ntDomain": None,
+        "dnsDomain": ".".join(
+            (getattr(machine, "computerDnsName", "") or "").split(".")[1:]) or None,
+        "osPlatform": getattr(machine, "osPlatform", "") or None,
+        "osBuild": getattr(machine, "osBuild", 0) or None,
+        "version": getattr(machine, "version", "") or None,
+        "firstSeenDateTime": getattr(machine, "firstSeen", "") or None,
+        "lastIpAddress": getattr(machine, "lastIpAddress", "") or None,
+        "lastExternalIpAddress": getattr(machine, "lastExternalIpAddress", "") or None,
+        "ipInterfaces": [ip for ip in [getattr(machine, "lastIpAddress", "")] if ip],
+        "healthStatus": _GRAPH_HEALTH.get(getattr(machine, "healthStatus", ""), "unknown"),
+        "onboardingStatus": _GRAPH_ONBOARDING.get(
+            getattr(machine, "onboardingStatus", ""), "insufficientInfo"),
+        "riskScore": _GRAPH_RISK.get(getattr(machine, "riskScore", ""), "none"),
+        "defenderAvStatus": "updated",
+        "rbacGroupId": getattr(machine, "rbacGroupId", 0) or None,
+        "rbacGroupName": getattr(machine, "rbacGroupName", "") or None,
+        "loggedOnUsers": [],
+        "vmMetadata": None,
+    }
+    return evidence
 
 _MDE_STATUS_MAP: dict[str, str] = {
     "New": "new",
@@ -41,12 +101,16 @@ _SEVERITY_RANK: dict[str, int] = {
     "high": 3,
 }
 
-_MDE_INDICATOR_TYPE_MAP: dict[str, str] = {
-    "FileSha256": "fileSha256",
-    "FileSha1": "fileSha1",
-    "IpAddress": "ipAddress",
-    "DomainName": "domainName",
-    "Url": "url",
+#: Where an MDE indicator's value belongs on a ``tiIndicator``. Graph has no
+#: ``indicatorValue``: the observable goes in the property that names it, and
+#: a file hash carries its algorithm in ``fileHashType`` beside it.
+_MDE_OBSERVABLE_MAP: dict[str, tuple[str, str | None]] = {
+    "FileSha256": ("fileHashValue", "sha256"),
+    "FileSha1": ("fileHashValue", "sha1"),
+    "FileMd5": ("fileHashValue", "md5"),
+    "IpAddress": ("networkDestinationIPv4", None),
+    "DomainName": ("domainName", None),
+    "Url": ("url", None),
 }
 
 _MDE_ACTION_MAP: dict[str, str] = {
@@ -88,13 +152,12 @@ def seed_graph_security(fake: Faker) -> None:
         created_dt = mde_alert.alertCreationTime or rand_ago(max_days=30)
         last_update_dt = mde_alert.lastUpdateTime or rand_ago(max_days=5)
 
-        # Build evidence with device cross-reference
-        evidence: list[dict] = []
-        mapping = store.get("edr_id_map", mde_alert.machineId) or {}
-        evidence.append({
-            "type": "device",
-            "deviceId": mapping.get("mde_machine_id", mde_alert.machineId),
-        })
+        # Graph's alert evidence is a typed object, not a pair of invented
+        # keys. `microsoft.graph.security.deviceEvidence` names the device
+        # twice — `mdeDeviceId` for Defender's id and `azureAdDeviceId` for
+        # the directory's — and carries the host's own description beside
+        # them, which is what a client reads to decide what it is looking at.
+        evidence: list[dict] = [_device_evidence(mde_alert, created_dt)]
 
         # Classification / determination for resolved alerts
         classification: str | None = None
@@ -166,7 +229,14 @@ def seed_graph_security(fake: Faker) -> None:
             key=lambda s: _SEVERITY_RANK.get(s, 0),
         )
 
-        incident_id = graph_uuid()
+        # Defender numbers its incidents. The Graph alert names its incident
+        # with a string (`incidentId` is `Edm.String` in the CSDL) and the
+        # Defender alert reports the same incident as a number — the Splunk
+        # add-on's sample declares `incidentId` a number. A GUID here left
+        # every Defender alert naming an incident nothing had, and the two
+        # products disagreeing about which incident an alert belongs to.
+        incident_number = i + 1
+        incident_id = str(incident_number)
         alert_ids = [a.id for a in group]
         categories = {a.category for a in group if a.category}
         category_str = next(iter(categories)) if categories else "SuspiciousActivity"
@@ -188,10 +258,16 @@ def seed_graph_security(fake: Faker) -> None:
         )
         graph_security_incident_repo.save(incident)
 
-        # Link incidentId back to each alert in this group
+        # Link the incident back to each alert in this group — on both
+        # surfaces, so a client that reads the Defender alert and a client
+        # that reads the Graph alert land on the same incident.
         for alert in group:
             alert.incidentId = incident_id
             graph_security_alert_repo.save(alert)
+            source = mde_alert_repo.get(alert.providerAlertId)
+            if source is not None:
+                source.incidentId = incident_number
+                mde_alert_repo.save(source)
 
     # ── Secure Scores (30 daily snapshots) ────────────────────────────────
     for day_index in range(30):
@@ -216,25 +292,3 @@ def seed_graph_security(fake: Faker) -> None:
             controlScores=control_scores,
         )
         graph_secure_score_repo.save(score)
-
-    # ── TI Indicators (mapped from MDE indicators) ────────────────────────
-    mde_indicators = mde_indicator_repo.list_all()
-    for mde_ind in mde_indicators:
-        indicator_id = graph_uuid()
-        ind_type = _MDE_INDICATOR_TYPE_MAP.get(mde_ind.indicatorType, "fileSha256")
-        action = _MDE_ACTION_MAP.get(mde_ind.action, "alert")
-
-        ti = GraphTiIndicator(
-            id=indicator_id,
-            action=action,
-            description=mde_ind.description,
-            expirationDateTime=mde_ind.expirationTime or ago(days=-90),
-            targetProduct="Microsoft Defender ATP",
-            threatType="Malware",
-            tlpLevel=random.choice(["white", "green", "amber", "red"]),
-            indicatorValue=mde_ind.indicatorValue,
-            indicatorType=ind_type,
-            createdDateTime=mde_ind.creationTimeDateTimeUtc or rand_ago(max_days=60),
-            lastReportedDateTime=mde_ind.lastUpdateTime or rand_ago(max_days=10),
-        )
-        graph_ti_indicator_repo.save(ti)

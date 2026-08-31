@@ -1,12 +1,11 @@
 """Elastic Security detection rule query handlers (read-only)."""
 from __future__ import annotations
 
-from dataclasses import asdict
-
+from application.es_rules.commands import _rule_to_dict as _to_response
 from domain.es_rule import EsRule
 from repository.es_rule_repo import es_rule_repo
 from utils.es_pagination import paginate_kibana
-from utils.es_response import build_kibana_list_response
+from utils.es_response import build_kibana_rules_response
 
 
 def find_rules(
@@ -29,17 +28,17 @@ def find_rules(
     Returns:
         Kibana paginated list response.
     """
-    records = [_rule_to_dict(r) for r in es_rule_repo.list_all()]
+    records = [_rule_to_dict(r, listed=True) for r in es_rule_repo.list_all()]
 
     if filter_str:
         records = _apply_filter(records, filter_str)
 
     if sort_field:
         reverse = sort_order.lower() == "desc"
-        records.sort(key=lambda r: r.get(sort_field, ""), reverse=reverse)
+        records.sort(key=lambda r: _sort_key(r, sort_field), reverse=reverse)
 
     page_items, total = paginate_kibana(records, page, per_page)
-    return build_kibana_list_response(page_items, page, per_page, total)
+    return build_kibana_rules_response(page_items, page, per_page, total)
 
 
 def get_rule(rule_id: str) -> dict | None:
@@ -75,27 +74,42 @@ def get_rule_by_rule_id(rule_id: str) -> dict | None:
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 
-def get_tags() -> list[str]:
-    """Return all unique tags across all detection rules.
+def _sort_key(record: dict, sort_field: str) -> tuple[int, float, str]:
+    """Resolve a sort field that may name a nested member.
 
-    Returns:
-        Sorted list of unique tag strings.
+    ``execution_summary.last_execution.date`` is one of the fields this
+    endpoint accepts, and a flat lookup found nothing under that name — so
+    every rule sorted equal and the list came back in insertion order while
+    reporting the sort it was asked for.
     """
-    tags: set[str] = set()
-    for rule in es_rule_repo.list_all():
-        tags.update(rule.tags)
-    return sorted(tags)
+    value: object = record
+    for part in sort_field.split("."):
+        if not isinstance(value, dict):
+            value = None
+            break
+        value = value.get(part)
+
+    # A pair, not the value itself: a missing path used to fall back to `""`,
+    # so sorting by a numeric field mixed `int` with `str` and the sort
+    # raised. The first member keeps absent values together at one end, the
+    # second orders what is there.
+    if isinstance(value, bool):
+        return (1, float(value), "")
+    if isinstance(value, (int, float)):
+        return (1, float(value), "")
+    if isinstance(value, str):
+        return (1, 0.0, value)
+    return (0, 0.0, "")
 
 
-def _rule_to_dict(rule: EsRule) -> dict:
-    """Convert a rule dataclass to dict, renaming ``from_field`` back to ``from``.
+def _rule_to_dict(rule: EsRule, *, listed: bool = False) -> dict:
+    """Render a rule as Kibana's ``RuleResponse``.
 
-    The domain dataclass uses ``from_field`` to avoid shadowing the Python
-    keyword; the Elastic API expects ``from``.
+    Delegates to the command module so reads and writes cannot describe the
+    same rule differently. The domain dataclass uses ``from_field`` to avoid
+    shadowing the Python keyword; the Elastic API expects ``from``.
     """
-    d = asdict(rule)
-    d["from"] = d.pop("from_field", "now-6m")
-    return d
+    return _to_response(rule, listed=listed)
 
 
 def _apply_filter(records: list[dict], filter_str: str) -> list[dict]:

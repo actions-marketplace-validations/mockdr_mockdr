@@ -112,14 +112,14 @@ const STATE_COLOR: Record<string, string> = {
       <table v-else class="w-full text-sm">
         <thead class="border-b border-s1-border">
           <tr class="text-left text-xs text-s1-muted uppercase tracking-wide">
-            <th class="px-5 py-3">Name</th>
-            <th class="px-5 py-3">State</th>
-            <th class="px-5 py-3">Type</th>
-            <th class="px-5 py-3">Sites</th>
-            <th class="px-5 py-3">Agents</th>
-            <th class="px-5 py-3">Users</th>
-            <th class="px-5 py-3">Created</th>
-            <th class="px-5 py-3"></th>
+            <th scope="col" class="px-5 py-3">Name</th>
+            <th scope="col" class="px-5 py-3">State</th>
+            <th scope="col" class="px-5 py-3">Type</th>
+            <th scope="col" class="px-5 py-3">Sites</th>
+            <th scope="col" class="px-5 py-3">Agents</th>
+            <th scope="col" class="px-5 py-3">Users</th>
+            <th scope="col" class="px-5 py-3">Created</th>
+            <th scope="col" class="px-5 py-3"></th>
           </tr>
         </thead>
         <tbody>
@@ -164,7 +164,7 @@ const STATE_COLOR: Record<string, string> = {
       <div class="card w-full max-w-md p-6 space-y-4">
         <div class="flex items-center justify-between">
           <h2 class="text-lg font-bold text-s1-text">{{ modalMode === 'create' ? 'New Account' : 'Edit Account' }}</h2>
-          <button @click="closeModal" class="text-s1-muted hover:text-s1-text"><X class="w-5 h-5" /></button>
+          <button @click="closeModal" class="text-s1-muted hover:text-s1-text" aria-label="Close modal"><X class="w-5 h-5" /></button>
         </div>
 
         <div class="space-y-3">
@@ -174,7 +174,7 @@ const STATE_COLOR: Record<string, string> = {
           </div>
           <div>
             <label class="block text-xs text-s1-muted mb-1">Account Type</label>
-            <select v-model="form.accountType" class="input w-full text-sm">
+            <select v-model="form.accountType" class="input w-full text-sm" aria-label="Account type">
               <option value="Trial">Trial</option>
               <option value="Paid">Paid</option>
             </select>

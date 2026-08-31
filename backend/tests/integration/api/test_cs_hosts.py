@@ -3,7 +3,10 @@
 Verifies host queries, entity retrieval, FQL filtering, pagination,
 device actions, and response envelope structure.
 """
+import pytest
 from fastapi.testclient import TestClient
+
+from application.cs_hosts import queries as host_queries
 
 
 def _cs_auth(client: TestClient) -> dict[str, str]:
@@ -214,8 +217,17 @@ class TestDeviceActions:
         )
         return query_resp.json()["resources"][0]
 
-    def test_contain_host(self, client: TestClient) -> None:
-        """Containment action sets status to containment_pending."""
+    def test_contain_host(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Containment action sets status to containment_pending.
+
+        Containment settles a second after it is issued, and a loaded run
+        can spend that second between the two calls below. This test is
+        about what the pending state is called, not about when it ends —
+        `test_lift_containment` beside it holds the clock the same way.
+        """
+        monkeypatch.setattr(host_queries, "_SETTLE_SECONDS", 3600.0)
         headers = _cs_auth(client)
         host_id = self._get_normal_host_id(client, headers)
 
@@ -236,8 +248,19 @@ class TestDeviceActions:
         host = entity_resp.json()["resources"][0]
         assert host["status"] == "containment_pending"
 
-    def test_lift_containment(self, client: TestClient) -> None:
-        """Lifting containment sets status back to normal."""
+    def test_lift_containment(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Lifting containment goes through its own pending state.
+
+        Falcon's fleet is seeded with `lift_containment_pending`, and going
+        straight to `normal` skipped a state a client can observe. The state
+        settles once the sensor has acknowledged.
+        """
+        # The state settles a second after the action, and a loaded test run
+        # can spend that second between the two calls below. This test is
+        # about which state it goes through, not about when it leaves it.
+        monkeypatch.setattr(host_queries, "_SETTLE_SECONDS", 3600.0)
         headers = _cs_auth(client)
         host_id = self._get_normal_host_id(client, headers)
 
@@ -263,7 +286,8 @@ class TestDeviceActions:
             headers=headers,
             json={"ids": [host_id]},
         )
-        assert entity_resp.json()["resources"][0]["status"] == "normal"
+        assert entity_resp.json()["resources"][0]["status"] == (
+            "lift_containment_pending")
 
     def test_invalid_action_name_returns_400(self, client: TestClient) -> None:
         headers = _cs_auth(client)

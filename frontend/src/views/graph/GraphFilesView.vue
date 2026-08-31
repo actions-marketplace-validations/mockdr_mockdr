@@ -70,10 +70,10 @@ onMounted(() => fetchData())
       <table class="w-full">
         <thead class="border-b border-s1-border">
           <tr>
-            <th class="table-header text-left">Name</th>
-            <th class="table-header text-left">Type</th>
-            <th class="table-header text-left">Size</th>
-            <th class="table-header text-left">Modified</th>
+            <th scope="col" class="table-header text-left">Name</th>
+            <th scope="col" class="table-header text-left">Type</th>
+            <th scope="col" class="table-header text-left">Size</th>
+            <th scope="col" class="table-header text-left">Modified</th>
           </tr>
         </thead>
         <tbody>
@@ -82,8 +82,8 @@ onMounted(() => fetchData())
             <tr v-for="item in items" :key="item.id" class="table-row">
               <td class="table-cell">
                 <div class="flex items-center gap-2">
-                  <Folder v-if="item.folder" class="w-4 h-4 text-yellow-400 flex-shrink-0" />
-                  <FileText v-else class="w-4 h-4 text-blue-400 flex-shrink-0" />
+                  <Folder v-if="item.folder" class="w-4 h-4 text-yellow-400 shrink-0" />
+                  <FileText v-else class="w-4 h-4 text-blue-400 shrink-0" />
                   <span class="font-medium text-s1-text text-sm">{{ item.name }}</span>
                 </div>
               </td>
@@ -112,9 +112,9 @@ onMounted(() => fetchData())
       <table class="w-full">
         <thead class="border-b border-s1-border">
           <tr>
-            <th class="table-header text-left">Name</th>
-            <th class="table-header text-left">URL</th>
-            <th class="table-header text-left">Created</th>
+            <th scope="col" class="table-header text-left">Name</th>
+            <th scope="col" class="table-header text-left">URL</th>
+            <th scope="col" class="table-header text-left">Created</th>
           </tr>
         </thead>
         <tbody>

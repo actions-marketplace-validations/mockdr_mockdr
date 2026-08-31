@@ -1,9 +1,9 @@
 """Microsoft Graph Security API endpoints."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 
-from api.graph_auth import require_graph_feature
+from api.graph_auth import require_graph_feature, require_graph_write
 from application.graph.security import queries as sec_queries
 from utils.graph_response import build_graph_error_response
 
@@ -15,8 +15,8 @@ router = APIRouter(tags=["Graph Security"])
 @router.get("/v1.0/security/alerts_v2")
 async def list_alerts_v2(
     filter_str: str = Query(None, alias="$filter"),
-    top: int = Query(100, alias="$top", le=999),
-    skip: int = Query(0, alias="$skip"),
+    top: int = Query(100, alias="$top", ge=1, le=999),
+    skip: int = Query(0, alias="$skip", ge=0),
     orderby: str = Query(None, alias="$orderby"),
     select: str = Query(None, alias="$select"),
     _: dict = Depends(require_graph_feature("security/alerts_v2")),
@@ -39,14 +39,14 @@ async def get_alert_v2(
         raise HTTPException(
             status_code=404,
             detail=build_graph_error_response(
-                "NotFound",
+                "notFound",
                 f"Resource '{alert_id}' does not exist or cannot be found.",
             ),
         )
     return result
 
 
-@router.patch("/v1.0/security/alerts_v2/{alert_id}")
+@router.patch("/v1.0/security/alerts_v2/{alert_id}", dependencies=[Depends(require_graph_write)])
 async def update_alert_v2(
     alert_id: str,
     body: dict = Body(...),
@@ -58,7 +58,7 @@ async def update_alert_v2(
         raise HTTPException(
             status_code=404,
             detail=build_graph_error_response(
-                "NotFound",
+                "notFound",
                 f"Resource '{alert_id}' does not exist or cannot be found.",
             ),
         )
@@ -70,8 +70,8 @@ async def update_alert_v2(
 @router.get("/v1.0/security/incidents")
 async def list_incidents(
     filter_str: str = Query(None, alias="$filter"),
-    top: int = Query(100, alias="$top", le=999),
-    skip: int = Query(0, alias="$skip"),
+    top: int = Query(100, alias="$top", ge=1, le=999),
+    skip: int = Query(0, alias="$skip", ge=0),
     orderby: str = Query(None, alias="$orderby"),
     select: str = Query(None, alias="$select"),
     expand: str = Query(None, alias="$expand"),
@@ -96,7 +96,7 @@ async def get_incident(
         raise HTTPException(
             status_code=404,
             detail=build_graph_error_response(
-                "NotFound",
+                "notFound",
                 f"Resource '{incident_id}' does not exist or cannot be found.",
             ),
         )
@@ -105,7 +105,18 @@ async def get_incident(
 
 # ── Advanced Hunting ──────────────────────────────────────────────────────────
 
-@router.post("/v1.0/security/runHuntingQuery")
+# Two spellings, both the vendor's own.  The documented request line is
+# `POST /security/runHuntingQuery`; the published OpenAPI carries only the
+# fully qualified `/security/microsoft.graph.security.runHuntingQuery`,
+# because the action lives in the `microsoft.graph.security` namespace — and
+# the official Graph SDKs are generated from that OpenAPI, so an SDK client
+# sends the qualified segment and nothing else.
+
+@router.post("/v1.0/security/runHuntingQuery", dependencies=[Depends(require_graph_write)])
+@router.post(
+    "/v1.0/security/microsoft.graph.security.runHuntingQuery",
+    dependencies=[Depends(require_graph_write)],
+)
 async def run_hunting_query(
     body: dict = Body(...),
     _: dict = Depends(require_graph_feature("security/runHuntingQuery")),
@@ -118,51 +129,20 @@ async def run_hunting_query(
 
 @router.get("/v1.0/security/secureScores")
 async def list_secure_scores(
-    top: int = Query(100, alias="$top", le=999),
-    skip: int = Query(0, alias="$skip"),
+    top: int = Query(100, alias="$top", ge=1, le=999),
+    skip: int = Query(0, alias="$skip", ge=0),
     _: dict = Depends(require_graph_feature("security/secureScores")),
 ) -> dict:
     """List secure score snapshots."""
     return sec_queries.list_secure_scores(top=top, skip=skip)
 
 
-# ── TI Indicators ────────────────────────────────────────────────────────────
-
-@router.get("/v1.0/security/tiIndicators")
-async def list_ti_indicators(
-    filter_str: str = Query(None, alias="$filter"),
-    top: int = Query(100, alias="$top", le=999),
-    skip: int = Query(0, alias="$skip"),
-    _: dict = Depends(require_graph_feature("security/tiIndicators")),
-) -> dict:
-    """List threat intelligence indicators."""
-    return sec_queries.list_ti_indicators(
-        filter_str=filter_str, top=top, skip=skip,
-    )
+# Microsoft removed the threat-intelligence indicator API from v1.0: the
+# name `tiIndicator` appears nowhere in the v1.0 OpenAPI, and beta carries it
+# marked `deprecated` with a removal date of 2026-04-10 and the note that the
+# legacy Graph Security API stopped returning data on 31 January 2025
+# (measured, both documents fetched from msgraph-metadata). mockdr served
+# `GET`, `POST` and `DELETE` under `/v1.0/security/tiIndicators`, so a client
+# could build against a path the product answers 404 for.
 
 
-@router.post("/v1.0/security/tiIndicators")
-async def create_ti_indicator(
-    body: dict = Body(...),
-    _: dict = Depends(require_graph_feature("security/tiIndicators")),
-) -> dict:
-    """Create a new threat intelligence indicator."""
-    return sec_queries.create_ti_indicator(body=body)
-
-
-@router.delete("/v1.0/security/tiIndicators/{indicator_id}")
-async def delete_ti_indicator(
-    indicator_id: str,
-    _: dict = Depends(require_graph_feature("security/tiIndicators")),
-) -> Response:
-    """Delete a threat intelligence indicator."""
-    deleted = sec_queries.delete_ti_indicator(indicator_id=indicator_id)
-    if not deleted:
-        raise HTTPException(
-            status_code=404,
-            detail=build_graph_error_response(
-                "NotFound",
-                f"Resource '{indicator_id}' does not exist or cannot be found.",
-            ),
-        )
-    return Response(status_code=204)

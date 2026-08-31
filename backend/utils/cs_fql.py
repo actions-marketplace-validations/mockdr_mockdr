@@ -31,9 +31,11 @@ class FqlClause:
     Attributes:
         field:       Field name the clause targets, e.g. ``"hostname"``.
         operator:    One of ``"eq"``, ``"neq"``, ``"gte"``, ``"lte"``,
-                     ``"gt"``, ``"lt"``, ``"in"``, ``"wildcard"``.
+                     ``"gt"``, ``"lt"``, ``"in"``, ``"nin"``, ``"wildcard"``,
+                     ``"not_wildcard"``.
         values:      List of values for the clause (single-element for
-                     scalar operators, multi-element for ``"in"`` / ``"or"``).
+                     scalar operators, multi-element for ``"in"`` /
+                     ``"nin"`` / ``"or"``).
         conjunction: How this clause joins with the preceding clause —
                      ``"and"`` or ``"or"``.
     """
@@ -76,7 +78,10 @@ def _classify_operator(op_chars: str, value: str) -> str:
         Canonical operator string.
     """
     if _BRACKET_RE.match(value):
-        return "in"
+        # The negation is read before the brackets: `field:!['a','b']` was
+        # classified as `in`, so a query for the hosts *outside* a set
+        # answered with exactly the hosts inside it.
+        return "nin" if op_chars in ("!", "!=") else "in"
     if op_chars == "!" or op_chars == "!=":
         return "neq"
     if op_chars == ">=":
@@ -117,12 +122,40 @@ def _extract_values(value_portion: str, operator: str) -> list[str]:
     Returns:
         List of unquoted value strings.
     """
-    if operator == "in":
+    if operator in ("in", "nin"):
         m = _BRACKET_RE.match(value_portion)
         if m:
             return [item.group(1) for item in _BRACKET_ITEM_RE.finditer(m.group(1))]
         return [_unquote(value_portion)]
     return [_unquote(value_portion)]
+
+
+def _ungrouped(raw: str) -> str:
+    """A term with its enclosing parentheses removed.
+
+    Falcon groups FQL terms with parentheses — its own documentation and its
+    console write `(device_id:['…'])`, and a host-group action carries that
+    form verbatim. Neither the splitter nor this parser knew the character:
+    a lone group was refused as an invalid expression, and a group beside
+    another term was dropped in silence, so
+    `(status:'normal')+platform_name:'Windows'` answered every Windows host
+    rather than the normal ones — a wider set than the caller asked for,
+    with a 200.
+    """
+    text = raw.strip()
+    while text.startswith("(") and text.endswith(")"):
+        depth = 0
+        for index, ch in enumerate(text):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                # The opening bracket closes before the end: the parentheses
+                # are not enclosing the whole term (`(a),(b)`).
+                if depth == 0 and index != len(text) - 1:
+                    return text
+        text = text[1:-1].strip()
+    return text
 
 
 def _parse_term(raw: str) -> FqlClause | None:
@@ -134,14 +167,27 @@ def _parse_term(raw: str) -> FqlClause | None:
     Returns:
         Parsed clause, or ``None`` if the term is unparseable.
     """
-    m = _TERM_RE.match(raw.strip())
+    m = _TERM_RE.match(_ungrouped(raw))
     if not m:
         return None
     fld = m.group(1)
     op_chars = m.group(2)
     value_portion = m.group(3)
-    operator = _classify_operator(op_chars, value_portion)
-    values = _extract_values(value_portion, operator)
+    # Falcon spells a wildcard match with the star *before* the value —
+    # `hostname:*'*prod*'`, which every console query uses. The star was read
+    # as part of the value, so the pattern never matched and every wildcard
+    # query in FQL answered with nothing.
+    starred = value_portion.startswith("*")
+    if starred:
+        value_portion = value_portion[1:]
+    negated_wildcard = starred and op_chars in ("!", "!=")
+    if negated_wildcard:
+        operator = "not_wildcard"
+    elif starred:
+        operator = "wildcard"
+    else:
+        operator = _classify_operator(op_chars, value_portion)
+    values = _extract_values(value_portion, "wildcard" if "wildcard" in operator else operator)
     return FqlClause(field=fld, operator=operator, values=values)
 
 
@@ -150,10 +196,10 @@ def _parse_term(raw: str) -> FqlClause | None:
 # ---------------------------------------------------------------------------
 
 def _smart_split(text: str, delimiter: str) -> list[str]:
-    """Split *text* on *delimiter*, respecting single-quotes and brackets.
+    """Split *text* on *delimiter*, respecting quotes, brackets and groups.
 
-    Delimiters inside ``'...'`` or ``[...]`` are treated as literal
-    characters and do not trigger a split.
+    Delimiters inside ``'...'``, ``[...]`` or ``(...)`` are treated as
+    literal characters and do not trigger a split.
 
     Args:
         text:      The string to split.
@@ -166,6 +212,7 @@ def _smart_split(text: str, delimiter: str) -> list[str]:
     current: list[str] = []
     in_quote = False
     in_bracket = False
+    depth = 0
 
     for ch in text:
         if ch == "'" and not in_bracket:
@@ -177,7 +224,13 @@ def _smart_split(text: str, delimiter: str) -> list[str]:
         elif ch == "]" and not in_quote:
             in_bracket = False
             current.append(ch)
-        elif ch == delimiter and not in_quote and not in_bracket:
+        elif ch == "(" and not in_quote and not in_bracket:
+            depth += 1
+            current.append(ch)
+        elif ch == ")" and not in_quote and not in_bracket:
+            depth = max(0, depth - 1)
+            current.append(ch)
+        elif ch == delimiter and not in_quote and not in_bracket and depth == 0:
             parts.append("".join(current))
             current = []
         else:
@@ -185,6 +238,21 @@ def _smart_split(text: str, delimiter: str) -> list[str]:
 
     parts.append("".join(current))
     return parts
+
+
+class FqlError(ValueError):
+    """Raised when a filter is not FQL at all.
+
+    The Falcon API refuses such a filter with a 400; mockdr used to return
+    every record instead, so a client that mistyped its filter — or built one
+    for a different API — was handed the whole collection and read it as the
+    matches.
+    """
+
+    def __init__(self, fql: str) -> None:
+        """Record the expression, which the message quotes."""
+        self.fql = fql
+        super().__init__(f"invalid filter expression: {fql}")
 
 
 def parse_fql(fql: str) -> list[FqlClause]:
@@ -198,6 +266,9 @@ def parse_fql(fql: str) -> list[FqlClause]:
 
     Returns:
         Ordered list of ``FqlClause`` objects representing the filter.
+
+    Raises:
+        FqlError: If the expression carries no readable clause at all.
     """
     if not fql or not fql.strip():
         return []
@@ -224,6 +295,9 @@ def parse_fql(fql: str) -> list[FqlClause]:
                     clause.conjunction = "or" if i > 0 else "and"
                     clauses.append(clause)
 
+    if not clauses:
+        # Something was sent and none of it was a `field:value` term.
+        raise FqlError(fql)
     return clauses
 
 
@@ -231,30 +305,39 @@ def parse_fql(fql: str) -> list[FqlClause]:
 # Public API — filtering
 # ---------------------------------------------------------------------------
 
-def _match_clause(record: dict, clause: FqlClause) -> bool:
+def _match_clause(record: object, clause: FqlClause) -> bool:
     """Test whether a single record satisfies one FQL clause.
 
     Args:
-        record: Dict record to test.
+        record: The record to test — a dict or a stored dataclass.
         clause: Parsed FQL clause.
 
     Returns:
         ``True`` if the record matches the clause.
     """
     field_val = _get_nested(record, clause.field)
-    field_str = str(field_val) if field_val is not None else ""
+    # An array-valued field matches when any member matches, which is how FQL
+    # treats them. Stringifying the list produced "['a', 'b']", so a query on
+    # tags, host_groups or any other array field could never match.
+    candidates = _candidate_values(field_val)
 
     if clause.operator == "eq":
-        return any(field_str == v for v in clause.values)
+        return any(c == v for c in candidates for v in clause.values)
 
     if clause.operator == "neq":
-        return all(field_str != v for v in clause.values)
+        return all(c != v for c in candidates for v in clause.values)
 
     if clause.operator == "wildcard":
-        return any(fnmatch(field_str, v) for v in clause.values)
+        return any(fnmatch(c, v) for c in candidates for v in clause.values)
+
+    if clause.operator == "not_wildcard":
+        return all(not fnmatch(c, v) for c in candidates for v in clause.values)
 
     if clause.operator == "in":
-        return field_str in clause.values
+        return any(c in clause.values for c in candidates)
+
+    if clause.operator == "nin":
+        return all(c not in clause.values for c in candidates)
 
     # Range operators — attempt numeric comparison first, fall back to string.
     if clause.operator in ("gte", "lte", "gt", "lt"):
@@ -264,6 +347,19 @@ def _match_clause(record: dict, clause: FqlClause) -> bool:
         return True
 
     return False
+
+
+def _candidate_values(field_val: Any) -> list[str]:
+    """Render a field as the values a clause may match against.
+
+    A scalar yields one candidate; an array yields one per member, so
+    membership works the way FQL defines it.
+    """
+    if field_val is None:
+        return [""]
+    if isinstance(field_val, (list, tuple, set)):
+        return [str(v) for v in field_val] or [""]
+    return [str(field_val)]
 
 
 def _compare_range(field_val: Any, target: str, op: str) -> bool:
@@ -308,7 +404,7 @@ def _compare_range(field_val: Any, target: str, op: str) -> bool:
     return fs < target
 
 
-def apply_fql(records: list[dict], fql: str) -> list[dict]:
+def apply_fql(records: list, fql: str) -> list:
     """Apply a CrowdStrike FQL filter string to a list of records.
 
     Args:
@@ -318,6 +414,9 @@ def apply_fql(records: list[dict], fql: str) -> list[dict]:
 
     Returns:
         Filtered subset matching all FQL conditions.
+
+    Raises:
+        FqlError: If the expression carries no readable clause at all.
     """
     clauses = parse_fql(fql)
     if not clauses:

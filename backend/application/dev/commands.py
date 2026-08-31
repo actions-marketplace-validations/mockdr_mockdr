@@ -1,9 +1,12 @@
 """Write-only application commands for dev tooling: reset, export, import, scenarios."""
 from __future__ import annotations
 
+import base64
+import binascii
 import logging
 import random
-from dataclasses import asdict
+import time
+from collections.abc import Callable
 from typing import Any
 
 from domain.account import Account
@@ -29,8 +32,51 @@ from domain.es_endpoint import EsEndpoint
 from domain.es_exception_item import EsExceptionItem
 from domain.es_exception_list import EsExceptionList
 from domain.es_rule import EsRule
+from domain.event_bus import AgentUpdated, ThreatCreated, event_bus
 from domain.exclusion import Exclusion
 from domain.firewall_rule import FirewallRule
+from domain.graph.administrative_unit import GraphAdministrativeUnit
+from domain.graph.app_protection_policy import GraphAppProtectionPolicy
+from domain.graph.application import GraphApplication
+from domain.graph.attack_simulation import GraphAttackSimulation
+from domain.graph.audit_log import GraphAuditLog
+from domain.graph.autopilot_device import GraphAutopilotDevice
+from domain.graph.autopilot_profile import GraphAutopilotProfile
+from domain.graph.channel import GraphChannel
+from domain.graph.channel_message import GraphChannelMessage
+from domain.graph.compliance_policy import GraphCompliancePolicy
+from domain.graph.conditional_access_policy import GraphConditionalAccessPolicy
+from domain.graph.detected_app import GraphDetectedApp
+from domain.graph.device_category import GraphDeviceCategory
+from domain.graph.device_configuration import GraphDeviceConfiguration
+from domain.graph.directory_role import GraphDirectoryRole
+from domain.graph.drive import GraphDrive
+from domain.graph.drive_item import GraphDriveItem
+from domain.graph.enrollment_restriction import GraphEnrollmentRestriction
+from domain.graph.group import GraphGroup
+from domain.graph.mail_folder import GraphMailFolder
+from domain.graph.mail_message import GraphMailMessage
+from domain.graph.mail_rule import GraphMailRule
+from domain.graph.managed_device import GraphManagedDevice
+from domain.graph.mobile_app import GraphMobileApp
+from domain.graph.named_location import GraphNamedLocation
+from domain.graph.oauth_client import GraphOAuthClient
+from domain.graph.organization import GraphOrganization
+from domain.graph.risk_detection import GraphRiskDetection
+from domain.graph.risky_user import GraphRiskyUser
+from domain.graph.secure_score import GraphSecureScore
+from domain.graph.security_alert import GraphSecurityAlert
+from domain.graph.security_incident import GraphSecurityIncident
+from domain.graph.service_health import GraphServiceHealth
+from domain.graph.service_principal import GraphServicePrincipal
+from domain.graph.sharepoint_site import GraphSharePointSite
+from domain.graph.sign_in_log import GraphSignInLog
+from domain.graph.subscribed_sku import GraphSubscribedSku
+from domain.graph.team import GraphTeam
+from domain.graph.threat_assessment import GraphThreatAssessment
+from domain.graph.update_ring import GraphUpdateRing
+from domain.graph.user import GraphUser
+from domain.graph.user_registration_detail import GraphUserRegistrationDetail
 from domain.group import Group
 from domain.ioc import IOC
 from domain.mde_alert import MdeAlert
@@ -42,7 +88,24 @@ from domain.mde_oauth_client import MdeOAuthClient
 from domain.mde_software import MdeSoftware
 from domain.mde_vulnerability import MdeVulnerability
 from domain.policy import Policy
+from domain.sentinel.alert import SentinelAlert
+from domain.sentinel.alert_rule import SentinelAlertRule
+from domain.sentinel.bookmark import SentinelBookmark
+from domain.sentinel.data_connector import SentinelDataConnector
+from domain.sentinel.entity import SentinelEntity
+from domain.sentinel.incident import SentinelIncident
+from domain.sentinel.incident_comment import SentinelIncidentComment
+from domain.sentinel.threat_indicator import SentinelThreatIndicator
+from domain.sentinel.watchlist import SentinelWatchlist
 from domain.site import Site
+from domain.splunk.hec_token import HecToken
+from domain.splunk.kv_collection import KVCollection
+from domain.splunk.notable_event import NotableEvent
+from domain.splunk.saved_search import SavedSearch
+from domain.splunk.search_job import SearchJob
+from domain.splunk.splunk_event import SplunkEvent
+from domain.splunk.splunk_index import SplunkIndex
+from domain.splunk.splunk_user import SplunkUser
 from domain.tag import Tag
 from domain.threat import Threat
 from domain.user import User
@@ -53,6 +116,7 @@ from domain.xdr_api_key import XdrApiKey
 from domain.xdr_audit_log import XdrAuditLog
 from domain.xdr_distribution import XdrDistribution
 from domain.xdr_endpoint import XdrEndpoint
+from domain.xdr_hash_exception import XdrHashException
 from domain.xdr_incident import XdrIncident
 from domain.xdr_ioc import XdrIoc
 from domain.xdr_script import XdrScript
@@ -61,12 +125,16 @@ from repository.activity_repo import activity_repo
 from repository.agent_repo import agent_repo
 from repository.store import store
 from repository.threat_repo import threat_repo
+from utils.serde import record_dict
 
 logger = logging.getLogger(__name__)
 
 # Collections whose values are domain dataclasses — reconstructed via ClassName(**data)
 _TYPED_COLLECTIONS: dict[str, type] = {
     "accounts": Account,
+    # An in-flight search job used to disappear on restart, so a client
+    # polling its sid got a 404 for a job the server had accepted.
+    "splunk_search_jobs": SearchJob,
     "sites": Site,
     "groups": Group,
     "agents": Agent,
@@ -121,6 +189,82 @@ _TYPED_COLLECTIONS: dict[str, type] = {
     "xdr_distributions": XdrDistribution,
     "xdr_api_keys": XdrApiKey,
     "xdr_xql_queries": XdrXqlQuery,
+    # Microsoft Graph
+    "graph_administrative_units": GraphAdministrativeUnit,
+    "graph_app_protection_policies": GraphAppProtectionPolicy,
+    "graph_applications": GraphApplication,
+    "graph_attack_simulations": GraphAttackSimulation,
+    "graph_audit_logs": GraphAuditLog,
+    "graph_autopilot_devices": GraphAutopilotDevice,
+    "graph_autopilot_profiles": GraphAutopilotProfile,
+    "graph_channel_messages": GraphChannelMessage,
+    "graph_channels": GraphChannel,
+    "graph_compliance_policies": GraphCompliancePolicy,
+    "graph_conditional_access_policies": GraphConditionalAccessPolicy,
+    "graph_detected_apps": GraphDetectedApp,
+    "graph_device_categories": GraphDeviceCategory,
+    "graph_device_configurations": GraphDeviceConfiguration,
+    "graph_directory_roles": GraphDirectoryRole,
+    "graph_drive_items": GraphDriveItem,
+    "graph_drives": GraphDrive,
+    "graph_enrollment_restrictions": GraphEnrollmentRestriction,
+    "graph_groups": GraphGroup,
+    "graph_mail_folders": GraphMailFolder,
+    "graph_mail_messages": GraphMailMessage,
+    "graph_mail_rules": GraphMailRule,
+    "graph_managed_devices": GraphManagedDevice,
+    "graph_mobile_apps": GraphMobileApp,
+    "graph_named_locations": GraphNamedLocation,
+    "graph_oauth_clients": GraphOAuthClient,
+    "graph_organization": GraphOrganization,
+    "graph_risk_detections": GraphRiskDetection,
+    "graph_risky_users": GraphRiskyUser,
+    "graph_secure_scores": GraphSecureScore,
+    "graph_security_alerts": GraphSecurityAlert,
+    "graph_security_incidents": GraphSecurityIncident,
+    "graph_service_health": GraphServiceHealth,
+    "graph_service_principals": GraphServicePrincipal,
+    "graph_sharepoint_sites": GraphSharePointSite,
+    "graph_sign_in_logs": GraphSignInLog,
+    "graph_subscribed_skus": GraphSubscribedSku,
+    "graph_teams": GraphTeam,
+    "graph_threat_assessments": GraphThreatAssessment,
+    "graph_update_rings": GraphUpdateRing,
+    "graph_user_registration_details": GraphUserRegistrationDetail,
+    "graph_users": GraphUser,
+    # Microsoft Sentinel
+    "sentinel_alert_rules": SentinelAlertRule,
+    "sentinel_alerts": SentinelAlert,
+    "sentinel_bookmarks": SentinelBookmark,
+    "sentinel_data_connectors": SentinelDataConnector,
+    "sentinel_entities": SentinelEntity,
+    "sentinel_incident_comments": SentinelIncidentComment,
+    "sentinel_incidents": SentinelIncident,
+    "sentinel_threat_indicators": SentinelThreatIndicator,
+    "sentinel_watchlists": SentinelWatchlist,
+    # Splunk
+    "splunk_events": SplunkEvent,
+    "splunk_hec_tokens": HecToken,
+    "splunk_indexes": SplunkIndex,
+    "splunk_kv_collections": KVCollection,
+    "splunk_notables": NotableEvent,
+    "splunk_saved_searches": SavedSearch,
+    "splunk_users": SplunkUser,
+    "xdr_hash_exceptions": XdrHashException,
+}
+
+# Collections whose values carry no identifier of their own — membership lists
+# and lookup tables keyed by something other than a record field. These are
+# snapshotted as ``{key: value}`` maps and restored verbatim.
+_MAPPING_COLLECTIONS = {
+    "edr_id_map",
+    # Seeded per user and keyed by user id; it was never registered, so a
+    # restart lost every user's registered authentication methods.
+    "graph_user_auth_methods",
+    "graph_detected_app_devices",
+    "graph_directory_role_members",
+    "graph_group_members",
+    "sentinel_oauth_clients",
 }
 
 # Collections whose values are already raw dicts (no domain class to reconstruct)
@@ -130,13 +274,38 @@ _RAW_COLLECTIONS = {
     "api_tokens",
     "star_rules",
     "remote_script_runs",
-    "agent_uploads",
     # CrowdStrike
     "cs_oauth_tokens",
     # Elastic Security
     "es_api_keys",
+    # The management console's own settings, which `PUT /system/configuration`
+    # changes: a console that forgot them on restart would answer a client
+    # its own change had never happened.
+    "system_config",
+    # Cortex XDR: the tenant's user directory, keyed by mail address, is who
+    # its incidents are assigned to — losing it on restart would leave every
+    # assignee pointing at nobody again.
+    "xdr_users",
     # Microsoft Defender
     "mde_oauth_tokens",
+    # None of these were registered, so an issued token, an open Splunk
+    # session or a fired alert vanished on restart while the rest of the
+    # store survived — leaving a client holding credentials the server had
+    # never heard of.
+    "graph_oauth_tokens",
+    "sentinel_oauth_tokens",
+    "splunk_sessions",
+    "splunk_fired_alerts",
+    "graph_safe_links_policies",
+    "graph_safe_attachments_policies",
+}
+
+# Collections whose values are raw bytes. `json.dump(default=str)` rendered
+# these as a Python repr ("b'PK\\x03\\x04…'") that import then skipped, so a
+# collected file was gone after a restart while the activity referencing it
+# remained.
+_BINARY_COLLECTIONS = {
+    "agent_uploads",
 }
 
 
@@ -146,8 +315,19 @@ def reset() -> dict:
     Returns:
         Dict with ``data.status`` confirming the reset.
     """
+    from api.routers.splunk.splunk_hec import reset_ack_state
+    from application.webhooks.delivery_log import clear as clear_delivery_log
     from infrastructure.seed import generate_all
     generate_all()
+    # Two pieces of state the store does not hold and `generate_all` cannot
+    # reach, both of which the API serves back: HEC's per-channel ack ids and
+    # the webhook delivery log.  A reset that leaves them is a reset that
+    # answers 200 and hands the caller the previous scenario.
+    reset_ack_state()
+    clear_delivery_log()
+    # Deliberately *not* reset: the rate-limit and proxy configuration, which
+    # are simulation settings a user set on purpose rather than data, and the
+    # Prometheus counters, which are monotonic by definition.
     return {"data": {"status": "reset complete"}}
 
 
@@ -162,17 +342,86 @@ def export_state() -> dict:
     snapshot: dict[str, Any] = {}
     for collection, _cls in _TYPED_COLLECTIONS.items():
         records = store.get_all(collection)
-        snapshot[collection] = [asdict(r) for r in records]
+        snapshot[collection] = [record_dict(r) for r in records]
     for collection in _RAW_COLLECTIONS:
-        snapshot[collection] = list(store.get_all(collection))
+        # Exported as a key->value map: several of these are keyed by a token
+        # or session id rather than an "id" field, which a bare list loses.
+        snapshot[collection] = dict(store.get_all_with_keys(collection))
+    for collection in _BINARY_COLLECTIONS:
+        snapshot[collection] = {
+            key: base64.b64encode(value).decode()
+            for key, value in store.get_all_with_keys(collection).items()
+            if isinstance(value, bytes)
+        }
+    for collection in _MAPPING_COLLECTIONS:
+        snapshot[collection] = dict(store.get_all_with_keys(collection))
     snapshot["_activity_order"] = store.get_activity_order()
+    # The writer's version: a snapshot from another release is loaded, but
+    # the log says which release wrote it when records are skipped.
+    from config import APP_VERSION
+
+    snapshot["_version"] = APP_VERSION
 
     # Persist proxy config (vendor connections survive restarts).
     from application.proxy import queries as proxy_queries
     cfg = proxy_queries.get_config_raw()
-    snapshot["_proxy_config"] = asdict(cfg)
+    snapshot["_proxy_config"] = record_dict(cfg)
 
     return snapshot
+
+
+#: Collections whose store key is not the object's ``id``. The repositories own
+#: these rules; import_state carried a partial copy that had drifted, so the six
+#: composite-keyed Graph collections came back under a bare id and every lookup
+#: by ``{user}:{message}`` missed. Keeping them in one table means a new
+#: composite key cannot be added to a repo without appearing here.
+_COMPOSITE_KEYS: dict[str, Callable[[Any], str]] = {
+    "policies": lambda o: f"{o.scopeType}:{o.scopeId}",
+    "alerts": lambda o: str(o.alertInfo["alertId"]),
+    "iocs": lambda o: str(o.uuid),
+    "graph_mail_messages": lambda o: f"{o._user_id}:{o.id}",
+    "graph_mail_folders": lambda o: f"{o._user_id}:{o.id}",
+    "graph_mail_rules": lambda o: f"{o._user_id}:{o.id}",
+    "graph_channels": lambda o: f"{o._team_id}:{o.id}",
+    "graph_channel_messages": lambda o: f"{o._team_id}:{o._channel_id}:{o.id}",
+    "graph_drive_items": lambda o: f"{o._drive_id}:{o.id}",
+}
+
+
+def _store_key(collection: str, obj: Any) -> str:
+    """Return the key *collection* stores *obj* under."""
+    builder = _COMPOSITE_KEYS.get(collection)
+    return builder(obj) if builder else str(obj.id)
+
+
+def _import_raw(collection: str, entries: object) -> int:
+    """Restore a raw-dict collection, accepting both snapshot shapes.
+
+    Newer snapshots carry a key->value map, which preserves keys that are not
+    an ``id`` field. Older ones carry a bare list; those keys are rebuilt the
+    way they used to be so an existing snapshot still loads.
+    """
+    if isinstance(entries, dict):
+        for key, value in entries.items():
+            store.save(collection, key, value)
+        return len(entries)
+
+    if not isinstance(entries, list):
+        return 0
+
+    restored = 0
+    for record in entries:
+        if not isinstance(record, dict):
+            continue
+        record_id = (
+            record.get("token", "") if collection == "api_tokens"
+            else record.get("id", "")
+        )
+        if not record_id:
+            continue
+        store.save(collection, record_id, record)
+        restored += 1
+    return restored
 
 
 def import_state(snapshot: dict) -> dict:
@@ -196,19 +445,7 @@ def import_state(snapshot: dict) -> dict:
         for record in records:
             try:
                 obj = cls(**record)
-                # Collections with non-standard primary keys:
-                #   policies  → "site:{scopeId}" or "group:{scopeId}"
-                #   alerts    → alertInfo["alertId"]  (no top-level id field)
-                #   iocs      → uuid  (not id)
-                if collection == "policies":
-                    key = f"{obj.scopeType}:{obj.scopeId}"
-                elif collection == "alerts":
-                    key = obj.alertInfo["alertId"]
-                elif collection == "iocs":
-                    key = obj.uuid
-                else:
-                    key = obj.id
-                store.save(collection, key, obj)
+                store.save(collection, _store_key(collection, obj), obj)
                 total += 1
             except (TypeError, KeyError) as exc:
                 logger.warning(
@@ -218,18 +455,25 @@ def import_state(snapshot: dict) -> dict:
                 skipped += 1
 
     for collection in _RAW_COLLECTIONS:
-        records = snapshot.get(collection, [])
-        for record in records:
-            if not isinstance(record, dict):
-                continue
-            # api_tokens are keyed by the token string; other raw dicts by "id"
-            if collection == "api_tokens":
-                record_id = record.get("token", "")
-            else:
-                record_id = record.get("id", "")
-            if not record_id:
-                continue
-            store.save(collection, record_id, record)
+        total += _import_raw(collection, snapshot.get(collection))
+
+    for collection in _BINARY_COLLECTIONS:
+        entries = snapshot.get(collection) or {}
+        if not isinstance(entries, dict):
+            continue
+        for key, encoded in entries.items():
+            try:
+                store.save(collection, key, base64.b64decode(str(encoded)))
+                total += 1
+            except (ValueError, binascii.Error):
+                logger.warning("Skipped unreadable binary entry in '%s'", collection)
+
+    for collection in _MAPPING_COLLECTIONS:
+        records = snapshot.get(collection, {})
+        if not isinstance(records, dict):
+            continue
+        for key, value in records.items():
+            store.save(collection, key, value)
             total += 1
 
     # Restore activity ordering so GET /activities returns newest-first correctly
@@ -263,6 +507,22 @@ def import_state(snapshot: dict) -> dict:
     return {"data": {"imported": total, "skipped": skipped}}
 
 
+def _save_agent(agent: Agent) -> None:
+    """Persist an agent and bridge the change to the SIEMs (ADR-009)."""
+    agent_repo.save(agent)
+    event_bus.publish(AgentUpdated(
+        entity_id=agent.id, payload=record_dict(agent), timestamp=time.time(),
+    ))
+
+
+def _save_threat(threat: Threat) -> None:
+    """Persist a threat and bridge it to the SIEMs (ADR-009)."""
+    threat_repo.save(threat)
+    event_bus.publish(ThreatCreated(
+        entity_id=threat.id, payload=record_dict(threat), timestamp=time.time(),
+    ))
+
+
 def trigger_scenario(scenario: str) -> dict:
     """Apply a named bulk mutation to the in-memory store.
 
@@ -281,7 +541,7 @@ def trigger_scenario(scenario: str) -> dict:
             agent.isInfected = True
             agent.infected = True
             agent.activeThreats = random.randint(1, 5)
-            agent_repo.save(agent)
+            _save_agent(agent)
         activity_repo.create(
             activity_type=5100,
             description=f"Scenario '{scenario}' triggered: {len(targets)} agents infected",
@@ -294,7 +554,7 @@ def trigger_scenario(scenario: str) -> dict:
         for agent in targets:
             agent.networkStatus = "disconnected"
             agent.isActive = False
-            agent_repo.save(agent)
+            _save_agent(agent)
         activity_repo.create(
             activity_type=5100,
             description=f"Scenario '{scenario}' triggered: {len(targets)} agents disconnected",
@@ -306,14 +566,14 @@ def trigger_scenario(scenario: str) -> dict:
             threat.threatInfo["incidentStatus"] = "resolved"
             threat.threatInfo["resolved"] = True
             threat.threatInfo["analystVerdict"] = "false_positive"
-            threat_repo.save(threat)
+            _save_threat(threat)
         for agent in agent_repo.list_all():
             agent.isInfected = False
             agent.infected = False
             agent.activeThreats = 0
             agent.networkStatus = "connected"
             agent.isActive = True
-            agent_repo.save(agent)
+            _save_agent(agent)
         activity_repo.create(
             activity_type=5100,
             description=f"Scenario '{scenario}' triggered: "
@@ -330,7 +590,7 @@ def trigger_scenario(scenario: str) -> dict:
             agent.infected = True
             agent.activeThreats = random.randint(3, 8)
             agent.networkStatus = "disconnected"
-            agent_repo.save(agent)
+            _save_agent(agent)
         activity_repo.create(
             activity_type=5100,
             description=f"Scenario '{scenario}' triggered: {len(targets)} agents compromised",

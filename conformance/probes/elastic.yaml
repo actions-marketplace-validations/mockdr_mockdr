@@ -1,0 +1,5061 @@
+# Elasticsearch and Kibana conformance probes.
+#
+# The two have genuinely different error envelopes — Elasticsearch nests an
+# `error` object with a top-level `status`, Kibana serves Hapi/Boom with
+# `statusCode` and `error` as a title string, and Kibana's Security Solution
+# routes use a third shape again. A client moving between them cannot use one
+# parser, which is exactly the sort of thing a mock gets wrong quietly.
+platform: elastic
+
+endpoints:
+  search:
+    mock: http://localhost:5001/elastic
+    real: http://localhost:19200
+  kibana:
+    mock: http://localhost:5001/kibana
+    real: http://localhost:15601
+
+credentials:
+  mock: {user: elastic, password: mock-elastic-password}
+  real: {user: elastic, password: "${env:ELASTIC_PASSWORD:-Probe-Passw0rd!}"}
+
+# What an Elasticsearch hit says about the cluster rather than about the API.
+# `took` is the run's own timing and `_shards` its topology; `max_score` is
+# compared, because whether a search is scored at all is behaviour.
+volatile_fields:
+  - took
+  - _shards
+  - _seq_no
+  - _primary_term
+  - _version
+  # The node a shard failure happened on, and the settings a cluster records
+  # about itself: an id, a creation time, and where it decided to put the
+  # shards. None of it is an answer about the API.
+  - node
+  - settings
+  # The uuid a shard failure names its index by: an install's own identifier.
+  - index_uuid
+
+# What happened during this run rather than what the API answers: a shard
+# that was still allocating when a search reached it puts a `failures` list
+# in the real reply that a mock has no equivalent for. Measured in CI, where
+# a cluster is seconds old.
+ignore_paths:
+  - $._shards.failures
+  - $.hits.hits[*]._shard
+  - $._shards.skipped
+
+significant_keys:
+  - status
+  - statusCode
+  - error
+  - type
+  - reason
+  - status_code
+
+probes:
+  # ── Elasticsearch ───────────────────────────────────────────────────────
+  - id: es-unauthenticated
+    endpoint: search
+    why: Elasticsearch's refusal envelope, which is not Kibana's.
+    request:
+      method: GET
+      path: /_cluster/health
+
+  - id: es-cluster-health
+    endpoint: search
+    why: >
+      The health document a client polls. Compared structurally — node counts
+      and shard numbers legitimately differ, the keys reporting them must not.
+    request:
+      method: GET
+      path: /_cluster/health
+      auth: basic
+    ignore_paths:
+      - $.cluster_name
+      # A single-node install is yellow (replicas unassigned); mockdr models
+      # a healthy cluster and says green. That is fixture, not behaviour.
+      - $.status
+
+  - id: es-missing-index
+    endpoint: search
+    why: >
+      index_not_found_exception, which carries a distinctive nested `error`
+      object with `root_cause`. A flattened imitation of it is the classic
+      way a mock breaks a client's error handling.
+    request:
+      method: GET
+      path: /no-such-index-conformance/_search
+      auth: basic
+
+  - id: es-malformed-query
+    endpoint: search
+    why: A syntactically invalid query body — parsing_exception.
+    request:
+      method: POST
+      path: /_search
+      json: {query: {not_a_real_clause: {}}}
+      auth: basic
+
+  - id: es-search-all
+    endpoint: search
+    why: >
+      The hit envelope itself: `hits.total.value`, `_shards`, `took`. Values
+      differ between a seeded mock and an empty install; the shape must not.
+    request:
+      method: POST
+      path: /_search
+      json: {size: 0}
+      auth: basic
+    ignore_paths:
+      # `_shards.failures` appears only when a shard failed. Kibana keeps
+      # creating and rolling over its own indices while the probes run, so a
+      # search across `_all` can catch one mid-allocation
+      # (`no_shard_available_action_exception`). That is the cluster's state
+      # at that second, not the API's shape — and a mock with no shards can
+      # never produce it.
+      - $._shards.failures
+
+  # ── Kibana ──────────────────────────────────────────────────────────────
+  - id: kbn-status
+    endpoint: kibana
+    why: >
+      How a client establishes it is talking to Kibana. Unauthenticated on
+      both by design.
+    request:
+      method: GET
+      path: /api/status
+    ignore_paths:
+      - $.name
+      - $.status.core
+      - $.metrics
+      - $.mockdr
+
+  - id: kbn-missing-route
+    endpoint: kibana
+    why: Kibana's Boom envelope for an unserved path.
+    request:
+      method: GET
+      path: /api/no_such_route_conformance
+      auth: basic
+
+  - id: kbn-spaces
+    endpoint: kibana
+    why: The space list, which a client reads before it writes anything.
+    request:
+      method: GET
+      path: /api/spaces/space
+      auth: basic
+
+  - id: kbn-unknown-space
+    endpoint: kibana
+    why: >
+      A space id that does not exist. mockdr returned the default space with
+      a 200 here until 2.0.3, which told a client a typo had worked.
+    request:
+      method: GET
+      path: /api/spaces/space/no-such-space-conformance
+      auth: basic
+
+  - id: kbn-detection-rules-find
+    endpoint: kibana
+    why: >
+      The Security Solution list envelope — page/perPage/total/data — which
+      differs from the platform's own list shape.
+    request:
+      method: GET
+      path: /api/detection_engine/rules/_find
+      query: {per_page: 1}
+      auth: basic
+    ignore_paths:
+      # Whether a rule carries these is a property of the rule, not of the
+      # endpoint: Kibana echoes `note` and the timeline pair only for a rule
+      # whose author set them, and fills `execution_summary` only once the
+      # rule has run. Both are pinned by measurement in the backend tests
+      # instead; comparing them here would compare which rule each install
+      # happens to hold first.
+      - $.data[*].note
+      - $.data[*].timeline_id
+      - $.data[*].timeline_title
+      - $.data[*].execution_summary
+
+  - id: kbn-rules-patch-no-identifier
+    endpoint: kibana
+    why: PATCH a rule without saying which rule.
+    request:
+      method: PATCH
+      path: /api/detection_engine/rules
+      json: {severity: high}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-rules-patch-unknown-rule-id
+    endpoint: kibana
+    why: PATCH a rule_id nothing resolves.
+    request:
+      method: PATCH
+      path: /api/detection_engine/rules
+      json: {rule_id: conformance-no-such-rule, severity: high}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-rules-put-no-identifier
+    endpoint: kibana
+    why: PUT a rule without either identifier.
+    request:
+      method: PUT
+      path: /api/detection_engine/rules
+      json: {name: c, description: d, risk_score: 1, severity: low, type: query,
+             query: "*:*", index: ["logs-*"], from: now-6m, interval: 5m}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-rules-put-unknown-rule-id
+    endpoint: kibana
+    why: PUT addressed by a rule_id alone, which is what a client that never saw the internal id has.
+    request:
+      method: PUT
+      path: /api/detection_engine/rules
+      json: {rule_id: conformance-no-such-rule, name: c, description: d,
+             risk_score: 1, severity: low, type: query, query: "*:*",
+             index: ["logs-*"], from: now-6m, interval: 5m}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-missing-xsrf
+    endpoint: kibana
+    why: >
+      A POST without the kbn-xsrf header. Kibana refuses it with a specific
+      message; accepting it would let a client omit a header it must send.
+    request:
+      method: POST
+      path: /api/detection_engine/rules
+      json: {name: conformance, description: probe, type: query, severity: low, risk_score: 1}
+      auth: basic
+
+  # ══ Widened coverage (2.0.5) ═══════════════════════════════════════════
+
+  # ── Elasticsearch: search features ──────────────────────────────────────
+  - id: es-count
+    endpoint: search
+    why: _count's envelope differs from _search's — no hits, a bare count.
+    request:
+      method: POST
+      path: /_count
+      json: {query: {match_all: {}}}
+      auth: basic
+
+  - id: es-aggs-terms-on-missing-index
+    endpoint: search
+    why: An aggregation against an index that is not there.
+    request:
+      method: POST
+      path: /no-such-index-conformance/_search
+      json: {size: 0, aggs: {by_x: {terms: {field: x}}}}
+      auth: basic
+
+  - id: es-aggs-unknown-type
+    endpoint: search
+    why: An aggregation type Elasticsearch does not have — which exception?
+    request:
+      method: POST
+      path: /_search
+      json: {size: 0, aggs: {a: {not_an_agg: {field: x}}}}
+      auth: basic
+
+  - id: es-size-negative
+    endpoint: search
+    why: A negative size is an illegal_argument_exception.
+    request:
+      method: POST
+      path: /_search
+      json: {size: -1}
+      auth: basic
+
+  - id: es-size-not-a-number
+    endpoint: search
+    why: A size that is not numeric.
+    request:
+      method: POST
+      path: /_search
+      json: {size: lots}
+      auth: basic
+
+  - id: es-from-too-large
+    endpoint: search
+    why: >
+      from+size beyond the 10000 window. Scoped to the bootstrap's index: on
+      `_all`, a shard the cluster is still allocating adds its own cause to
+      the chain, which says nothing about the window rule.
+    request:
+      method: POST
+      path: /${index}/_search
+      json: {from: 20000, size: 10}
+      auth: basic
+
+  - id: es-body-not-an-object
+    endpoint: search
+    why: A JSON array where a search body is expected.
+    request:
+      method: POST
+      path: /_search
+      json: [1, 2, 3]
+      auth: basic
+
+  - id: es-mget-no-docs
+    endpoint: search
+    why: _mget without docs or ids.
+    request:
+      method: POST
+      path: /_mget
+      json: {}
+      auth: basic
+
+  - id: es-mget-missing-index
+    endpoint: search
+    why: _mget against an unknown index.
+    request:
+      method: POST
+      path: /no-such-index-conformance/_mget
+      json: {ids: ["1"]}
+      auth: basic
+
+  - id: es-mapping-missing-index
+    endpoint: search
+    why: _mapping for an index that does not exist.
+    request:
+      method: GET
+      path: /no-such-index-conformance/_mapping
+      auth: basic
+
+  - id: es-index-exists-missing
+    endpoint: search
+    why: HEAD on an unknown index is a bare 404 with no body.
+    request:
+      method: HEAD
+      path: /no-such-index-conformance
+      auth: basic
+
+  - id: es-cat-indices
+    endpoint: search
+    why: >
+      _cat/indices?format=json, the row a client reads. Scoped to the
+      bootstrap's index: listing everything measures Kibana creating and
+      rolling over its own indices — a row whose stats are not yet available
+      — rather than the shape of the row itself.
+    request:
+      method: GET
+      path: /_cat/indices/${index}
+      query: {format: json}
+      auth: basic
+
+  - id: es-cat-unknown
+    endpoint: search
+    why: A _cat endpoint that does not exist.
+    request:
+      method: GET
+      path: /_cat/no_such_thing
+      auth: basic
+
+  - id: es-root
+    endpoint: search
+    why: GET / — the banner a client reads to learn the version.
+    request:
+      method: GET
+      path: /
+      auth: basic
+    ignore_paths:
+      - $.name
+      - $.cluster_name
+      - $.cluster_uuid
+      - $.tagline
+
+  - id: es-unknown-path
+    endpoint: search
+    why: A path Elasticsearch has no handler for — the envelope says "no handler found".
+    request:
+      method: GET
+      path: /_no_such_endpoint_conformance
+      auth: basic
+
+  - id: es-bulk-empty
+    endpoint: search
+    why: _bulk with an empty body.
+    request:
+      method: POST
+      path: /_bulk
+      content: ""
+      headers: {Content-Type: application/x-ndjson}
+      auth: basic
+
+  - id: es-bulk-bad-ndjson
+    endpoint: search
+    why: _bulk with a body that is not NDJSON action lines.
+    request:
+      method: POST
+      path: /_bulk
+      content: "{not json\n"
+      headers: {Content-Type: application/x-ndjson}
+      auth: basic
+
+  - id: es-security-authenticate
+    endpoint: search
+    why: _security/_authenticate — who am I.
+    request:
+      method: GET
+      path: /_security/_authenticate
+      auth: basic
+    ignore_paths:
+      - $.roles
+      - $.metadata
+      - $.full_name
+      - $.email
+      - $.authentication_realm
+      - $.lookup_realm
+
+  - id: es-wrong-password
+    endpoint: search
+    why: Wrong Basic credentials, as opposed to none.
+    request:
+      method: GET
+      path: /_cluster/health
+      headers: {Authorization: "Basic ZWxhc3RpYzp3cm9uZw=="}
+
+  # ── Kibana: detection rules ─────────────────────────────────────────────
+  - id: kbn-rule-missing-by-id
+    endpoint: kibana
+    why: rules?id= for an id that does not exist.
+    request:
+      method: GET
+      path: /api/detection_engine/rules
+      query: {id: 00000000-0000-0000-0000-000000000000}
+      auth: basic
+
+  - id: kbn-rule-missing-by-rule-id
+    endpoint: kibana
+    why: rules?rule_id= for an unknown rule_id — a different message.
+    request:
+      method: GET
+      path: /api/detection_engine/rules
+      query: {rule_id: no-such-rule-conformance}
+      auth: basic
+
+  - id: kbn-rule-get-no-params
+    endpoint: kibana
+    why: rules with neither id nor rule_id.
+    request:
+      method: GET
+      path: /api/detection_engine/rules
+      auth: basic
+
+  - id: kbn-rule-create-missing-fields
+    endpoint: kibana
+    why: >
+      Creating a rule without required fields. The Security Solution answers
+      a 400 with a message naming the first missing field.
+    request:
+      method: POST
+      path: /api/detection_engine/rules
+      json: {name: conformance}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-rule-create-bad-type
+    endpoint: kibana
+    why: A rule type Kibana does not have.
+    request:
+      method: POST
+      path: /api/detection_engine/rules
+      json: {name: c, description: d, type: not_a_type, severity: low, risk_score: 1}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-rules-find-bad-sort
+    endpoint: kibana
+    why: _find with a sort field that is not sortable.
+    request:
+      method: GET
+      path: /api/detection_engine/rules/_find
+      query: {sort_field: no_such_field, per_page: 1}
+      auth: basic
+
+  - id: kbn-rules-find-per-page-zero
+    endpoint: kibana
+    why: per_page=0.
+    request:
+      method: GET
+      path: /api/detection_engine/rules/_find
+      query: {per_page: 0}
+      auth: basic
+
+  - id: kbn-bulk-action-unknown
+    endpoint: kibana
+    why: rules/_bulk_action with an action Kibana does not have.
+    request:
+      method: POST
+      path: /api/detection_engine/rules/_bulk_action
+      json: {action: explode, ids: []}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-rule-delete-missing
+    endpoint: kibana
+    why: DELETE rules?rule_id= for an unknown rule.
+    request:
+      method: DELETE
+      path: /api/detection_engine/rules
+      query: {rule_id: no-such-rule-conformance}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-signals-search-empty
+    endpoint: kibana
+    why: signals/search with an empty body.
+    request:
+      method: POST
+      path: /api/detection_engine/signals/search
+      json: {}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-signals-status-no-ids
+    endpoint: kibana
+    why: signals/status with neither signal_ids nor query.
+    request:
+      method: POST
+      path: /api/detection_engine/signals/status
+      json: {status: closed}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  # ── Kibana: cases ───────────────────────────────────────────────────────
+  - id: kbn-case-missing
+    endpoint: kibana
+    why: GET cases/{id} for an unknown case.
+    request:
+      method: GET
+      path: /api/cases/00000000-0000-0000-0000-000000000000
+      auth: basic
+
+  - id: kbn-case-create-missing-fields
+    endpoint: kibana
+    why: Creating a case with only a title.
+    request:
+      method: POST
+      path: /api/cases
+      json: {title: conformance}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-cases-find-bad-status
+    endpoint: kibana
+    why: cases/_find with a status value Kibana does not have.
+    request:
+      method: GET
+      path: /api/cases/_find
+      query: {status: exploded}
+      auth: basic
+
+  - id: es-cat-json-filtered-to-nothing
+    endpoint: search
+    why: >
+      A list that a filter leaves empty is written as nothing at all, where
+      an object that filters to nothing is written `{}`.
+    request:
+      method: GET
+      path: /_cat/health
+      query: {format: json, filter_path: zzz-nothing}
+      auth: basic
+
+  - id: es-cat-table-is-not-shaped
+    endpoint: search
+    why: >
+      `pretty` and `filter_path` do nothing to a `_cat` table — the answer
+      has to be a document first.
+    request:
+      method: GET
+      path: /_cat/health
+      query: {pretty: "", filter_path: zzz-nothing}
+      auth: basic
+
+  # Both are scoped to the seeded index.  Unscoped, they listed every index
+  # the target happened to hold — on the mock four, on a real cluster all of
+  # Kibana's system indices too — and a cluster that has just started has one
+  # of those closed, where `store.size` is `null` along with `docs.count`,
+  # `docs.deleted`, `pri.store.size` and `dataset.size`.  The type union then
+  # read `null|string` against the mock's `string`, which says nothing about
+  # what these two probes ask and turned CI red on a cluster's startup
+  # timing.  mockdr has no closed index to answer `null` for, and inventing
+  # one to match would be inventing.
+  - id: es-cat-bytes-raw
+    endpoint: search
+    needs_seed: true
+    why: >
+      `bytes=b` asks for the raw count; mockdr wrote a rendered `180kb`
+      whatever was asked, because the row carried a string and not a number.
+    request:
+      method: GET
+      path: /_cat/indices/${seed_index}
+      query: {h: "store.size", bytes: b, format: json}
+      auth: basic
+
+  - id: es-cat-bytes-unit
+    endpoint: search
+    needs_seed: true
+    why: A unit divides and truncates — 77 kB in megabytes is 0.
+    request:
+      method: GET
+      path: /_cat/indices/${seed_index}
+      query: {h: "store.size", bytes: mb, format: json}
+      auth: basic
+
+  - id: es-filter-path-keeps-what-it-names
+    endpoint: search
+    why: A client asking for two members was handed the whole health document.
+    request:
+      method: GET
+      path: /_cluster/health
+      query: {filter_path: "status,cluster_name"}
+      auth: basic
+    ignore_paths:
+      # The same fixture difference `es-cluster-health` states: a single-node
+      # install is yellow, and mockdr models a healthy cluster.
+      - $.status
+
+  - id: es-filter-path-drops-what-it-marks
+    endpoint: search
+    why: A leading `-` drops instead of keeping.
+    request:
+      method: GET
+      path: /_count
+      query: {filter_path: "-_shards"}
+      auth: basic
+
+  - id: es-filter-path-matching-nothing
+    endpoint: search
+    why: Nothing matching answers an empty document, not the whole one.
+    request:
+      method: GET
+      path: /_count
+      query: {filter_path: "zzz-nothing"}
+      auth: basic
+
+  - id: es-filter-path-nested
+    endpoint: search
+    why: A dotted path reaches into the hits.
+    request:
+      method: GET
+      path: /_count
+      query: {filter_path: "_shards.total"}
+      auth: basic
+
+  - id: es-opaque-id-comes-back
+    endpoint: search
+    why: >
+      The official clients offer `opaque_id` so a request can be found again
+      in a log, and mockdr dropped it.
+    request:
+      method: GET
+      path: /_count
+      headers: {X-Opaque-Id: conformance-probe}
+      auth: basic
+
+  - id: es-aliases-with-nothing-to-do
+    endpoint: search
+    why: An alias update with an empty action list, which used to be acknowledged.
+    request:
+      method: POST
+      path: /_aliases
+      json: {actions: []}
+      auth: basic
+
+  - id: es-aliases-unknown-member
+    endpoint: search
+    why: An alias body carrying a member Elasticsearch refuses by name.
+    request:
+      method: POST
+      path: /_aliases
+      json: {zzz_undeclared_member: 1}
+      auth: basic
+
+  - id: es-count-takes-only-a-query
+    endpoint: search
+    why: A `_search` member sent to `_count`, which used to be dropped silently.
+    request:
+      method: POST
+      path: /_count
+      json: {size: 1}
+      auth: basic
+
+  - id: kbn-export-without-objects
+    endpoint: kibana
+    why: An export naming nothing, which used to export everything.
+    request:
+      method: POST
+      path: /api/detection_engine/rules/_export
+      json: {}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-export-missing-rule
+    endpoint: kibana
+    why: An export naming a rule that does not exist.
+    request:
+      method: POST
+      path: /api/detection_engine/rules/_export
+      json: {objects: [{rule_id: conformance-no-such-rule}]}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-suggestions-without-a-field
+    endpoint: kibana
+    why: Autocomplete with no field named, which used to answer with every host.
+    request:
+      method: POST
+      path: /api/endpoint/suggestions/eventFilters
+      json: {}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-suggestions-wrong-type
+    endpoint: kibana
+    why: >
+      `suggestion_type` has exactly one legal value and mockdr read it not
+      at all — every name answered the same list.
+    request:
+      method: POST
+      path: /api/endpoint/suggestions/trustedApps
+      json: {field: "host.os.name", query: ""}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-suggestions-without-a-query
+    endpoint: kibana
+    why: The body needs a query as well as a field.
+    request:
+      method: POST
+      path: /api/endpoint/suggestions/eventFilters
+      json: {field: "host.os.name"}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-item-create-empty
+    endpoint: kibana
+    why: An exception item with nothing in it, which used to be created.
+    request:
+      method: POST
+      path: /api/exception_lists/items
+      json: {}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-item-create-unknown-list
+    endpoint: kibana
+    why: An exception item on a list that does not exist.
+    request:
+      method: POST
+      path: /api/exception_lists/items
+      json: {list_id: conformance-no-such-list, name: n, description: d,
+             type: simple,
+             entries: [{field: a, operator: included, type: match, value: b}]}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-item-create-bad-entry
+    endpoint: kibana
+    why: An entry that satisfies no branch of the entry union.
+    request:
+      method: POST
+      path: /api/exception_lists/items
+      json: {list_id: conformance-no-such-list, name: n, description: d,
+             type: simple, entries: [{nope: 1}]}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-item-create-unknown-member
+    endpoint: kibana
+    why: An exception item body carrying a member the codec has no definition for.
+    request:
+      method: POST
+      path: /api/exception_lists/items
+      json: {list_id: conformance-no-such-list, name: n, description: d,
+             type: simple, nonsense_member: 1,
+             entries: [{field: a, operator: included, type: match, value: b}]}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-item-update-no-identifier
+    endpoint: kibana
+    why: An item update naming no item — a 404 here, not a 400.
+    request:
+      method: PUT
+      path: /api/exception_lists/items
+      json: {name: n, description: d, type: simple,
+             entries: [{field: a, operator: included, type: match, value: b}]}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-item-get-no-identifier
+    endpoint: kibana
+    why: Reading an item without saying which.
+    request:
+      method: GET
+      path: /api/exception_lists/items
+      auth: basic
+
+  - id: kbn-item-get-missing
+    endpoint: kibana
+    why: Reading an item that does not exist, named by the id that addressed it.
+    request:
+      method: GET
+      path: /api/exception_lists/items
+      query: {item_id: conformance-no-such-item, namespace_type: single}
+      auth: basic
+
+  - id: kbn-item-get-bad-namespace
+    endpoint: kibana
+    why: A namespace_type Kibana does not have — a query error, not an empty result.
+    request:
+      method: GET
+      path: /api/exception_lists/items
+      query: {item_id: conformance-no-such-item, namespace_type: nope}
+      auth: basic
+
+  - id: kbn-item-delete-no-identifier
+    endpoint: kibana
+    why: Deleting an item without saying which — worded unlike the read.
+    request:
+      method: DELETE
+      path: /api/exception_lists/items
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-items-find-no-list
+    endpoint: kibana
+    why: Listing items without a list_id, which used to answer with all of them.
+    request:
+      method: GET
+      path: /api/exception_lists/items/_find
+      auth: basic
+
+  - id: kbn-cases-bulk-get-public-path
+    endpoint: kibana
+    why: _bulk_get under /api, where Kibana keeps it only under /internal.
+    request:
+      method: POST
+      path: /api/cases/_bulk_get
+      json: {ids: ["00000000-0000-0000-0000-000000000000"]}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-cases-bulk-get-missing
+    endpoint: kibana
+    why: _bulk_get for a case id nothing resolves.
+    request:
+      method: POST
+      path: /internal/cases/_bulk_get
+      json: {ids: ["00000000-0000-0000-0000-000000000000"]}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-cases-bulk-get-no-ids
+    endpoint: kibana
+    why: _bulk_get without the ids it validates.
+    request:
+      method: POST
+      path: /internal/cases/_bulk_get
+      json: {}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-cases-bulk-get-empty-ids
+    endpoint: kibana
+    why: _bulk_get with an empty ids array.
+    request:
+      method: POST
+      path: /internal/cases/_bulk_get
+      json: {ids: []}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-cases-bulk-get-nonstring-id
+    endpoint: kibana
+    why: _bulk_get with an id that is not a string.
+    request:
+      method: POST
+      path: /internal/cases/_bulk_get
+      json: {ids: [1]}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-cases-bulk-get-ids-not-an-array
+    endpoint: kibana
+    why: _bulk_get with a string where ids belongs — Kibana joins before validating.
+    request:
+      method: POST
+      path: /internal/cases/_bulk_get
+      json: {ids: "x"}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-case-comment-missing-case
+    endpoint: kibana
+    why: Commenting on a case that does not exist.
+    request:
+      method: POST
+      path: /api/cases/00000000-0000-0000-0000-000000000000/comments
+      json: {comment: hi, type: user, owner: securitySolution}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-cases-patch-no-version
+    endpoint: kibana
+    why: PATCH cases without the version Kibana requires for optimistic locking.
+    request:
+      method: PATCH
+      path: /api/cases
+      json: {cases: [{id: 00000000-0000-0000-0000-000000000000, title: x}]}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  # ── Kibana: exception lists ─────────────────────────────────────────────
+  - id: kbn-exception-list-missing
+    endpoint: kibana
+    why: exception_lists?list_id= for an unknown list.
+    request:
+      method: GET
+      path: /api/exception_lists
+      query: {list_id: no-such-list-conformance}
+      auth: basic
+
+  - id: kbn-exception-list-create-missing
+    endpoint: kibana
+    why: Creating an exception list without required fields.
+    request:
+      method: POST
+      path: /api/exception_lists
+      json: {name: c}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  # ── Kibana: endpoint ────────────────────────────────────────────────────
+  - id: kbn-endpoint-missing
+    endpoint: kibana
+    why: endpoint/metadata/{id} for an unknown agent.
+    request:
+      method: GET
+      path: /api/endpoint/metadata/00000000-0000-0000-0000-000000000000
+      auth: basic
+
+  - id: kbn-isolate-no-ids
+    endpoint: kibana
+    why: isolate with no endpoint_ids.
+    request:
+      method: POST
+      path: /api/endpoint/action/isolate
+      json: {}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-action-missing
+    endpoint: kibana
+    why: endpoint/action/{id} for an unknown action.
+    request:
+      method: GET
+      path: /api/endpoint/action/00000000-0000-0000-0000-000000000000
+      auth: basic
+
+  # ── Kibana: platform ────────────────────────────────────────────────────
+  - id: kbn-wrong-password
+    endpoint: kibana
+    why: Wrong Basic credentials against Kibana — its own 401 shape, not ES's.
+    request:
+      method: GET
+      path: /api/spaces/space
+      headers: {Authorization: "Basic ZWxhc3RpYzp3cm9uZw=="}
+
+  - id: kbn-features
+    endpoint: kibana
+    why: /api/features, the capability list.
+    request:
+      method: GET
+      path: /api/features
+      auth: basic
+
+  - id: kbn-fleet-agents
+    endpoint: kibana
+    why: fleet/agents, the inventory.
+    request:
+      method: GET
+      path: /api/fleet/agents
+      query: {perPage: 1}
+      auth: basic
+
+  # ══ Measurements the review and fuzzing asked for ══════════════════════
+  - id: es-unknown-top-level-key
+    endpoint: search
+    why: >
+      `{"a": {...}}` as a search body. Elasticsearch refuses an unknown key
+      with parsing_exception; mockdr answered 200 with every hit.
+    request:
+      method: POST
+      path: /_search
+      json: {a: {b: 1}}
+      auth: basic
+
+  - id: es-search-source-param
+    endpoint: search
+    why: GET _search?source= carries the body in the query string.
+    request:
+      method: GET
+      path: /_search
+      query: {source: '{"query":{"bogus":{}}}', source_content_type: application/json}
+      auth: basic
+
+  - id: kbn-case-create-garbage
+    endpoint: kibana
+    why: >
+      A body with none of the case fields. mockdr created a case with an
+      empty title and answered 200.
+    request:
+      method: POST
+      path: /api/cases
+      json: {a: {b: 1}}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  # ── Elasticsearch: time filters and deep paging (2.3.0) ─────────────────
+  #
+  # A bad date-math bound is deliberately not probed here. The real target's
+  # index carries no mapping for the field, so its shard never parses the
+  # bound and answers 200; the refusal only appears on a mapped date field,
+  # which a mock without mappings cannot arrange. That behaviour is pinned by
+  # unit tests taken from 8.15 directly.
+  #
+  # The sorts below use `_doc` for the same reason: sorting on `@timestamp`
+  # against an unmapped index fails with query_shard_exception before
+  # anything under test is reached.
+
+  - id: es-search-after-without-sort
+    endpoint: search
+    why: >
+      search_after is meaningless without a sort, and Elasticsearch says so
+      rather than paging from an arbitrary point. Shard-level, so the refusal
+      arrives wrapped in a search_phase_execution_exception.
+    request:
+      method: POST
+      path: /${index}/_search
+      json: {size: 2, search_after: [1]}
+      auth: basic
+    ignore_paths:
+      # Which shard of which index failed is the cluster's own topology.
+      - $.error.failed_shards[*].index
+      - $.error.failed_shards[*].node
+
+  - id: es-search-after-length-mismatch
+    endpoint: search
+    why: >
+      A cursor with more values than the sort has keys — the shape of a
+      client that changed its sort mid-page.
+    request:
+      method: POST
+      path: /${index}/_search
+      json: {size: 2, sort: ["_doc"], search_after: [1, 2]}
+      auth: basic
+    ignore_paths:
+      - $.error.failed_shards[*].index
+      - $.error.failed_shards[*].node
+
+  - id: es-sorted-search-envelope
+    endpoint: search
+    why: >
+      A sorted search is not a scored one: Elasticsearch nulls `max_score`,
+      and each hit carries a `sort` array instead of a `_score`. Without
+      those values no client can page with search_after at all.
+    request:
+      method: POST
+      path: /${index}/_search
+      json: {size: 1, sort: ["_doc"]}
+      auth: basic
+    ignore_paths:
+      # Hit contents are fixture: the real index here is empty, mockdr is
+      # seeded. The envelope around them is what this probe compares.
+      - $.hits.hits
+      - $._shards
+      - $.hits.total.value
+
+  - id: es-date-histogram-removed-interval
+    endpoint: search
+    why: >
+      `interval` was removed from date_histogram in Elasticsearch 8; a body
+      still sending it is refused by name, with the position of the field
+      inside the reason text. mockdr read it as a calendar interval and
+      answered 200, so a client could keep an interval the real cluster
+      rejects.
+    request:
+      method: POST
+      path: /${index}/_search
+      content: '{"size":0,"aggs":{"p":{"date_histogram":{"field":"@timestamp","interval":"1d"}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  # ── Seeded semantics: the same documents on both sides (2.3.0) ─────────
+  #
+  # These need --seeded, which creates `conformance-seeded` on both targets
+  # and fills it with six known documents. Every window below is anchored
+  # to those documents rather than to the clock, so the expectations do not
+  # drift; the two `now`-relative bounds are wide enough to stay true.
+
+  - id: es-seeded-date-math-window
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A relative window. Compared as a string, `now-30d` was false for every document, so every Kibana time picker matched nothing.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "query": {"range": {"@timestamp": {"gte": "now-10y", "lte": "now+1y"}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-date-math-anchored
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      Anchored date math, which resolves to the same instant on every run.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 20, "sort": [{"name": "asc"}], "_source": ["name"], "query": {"range": {"@timestamp": {"gte": "2026-08-03T00:00:00.000Z||-1d"}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-date-math-rounding-gte
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      `gte: <date>||/d` rounds down, taking in the whole day.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 20, "sort": [{"name": "asc"}], "_source": ["name"], "query": {"range": {"@timestamp": {"gte": "2026-08-03T09:00:00.000Z||/d"}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-date-math-rounding-lt
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      `lt` rounds down too, which excludes that whole day.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 20, "sort": [{"name": "asc"}], "_source": ["name"], "query": {"range": {"@timestamp": {"lt": "2026-08-03T09:00:00.000Z||/d"}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-date-math-rounding-lte
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      `lte` rounds up instead, which includes it.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 20, "sort": [{"name": "asc"}], "_source": ["name"], "query": {"range": {"@timestamp": {"lte": "2026-08-03T09:00:00.000Z||/d"}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-query-string-range
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      Lucene's own range spelling, which had no support at all here.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 20, "sort": [{"name": "asc"}], "_source": ["name"], "query": {"query_string": {"query": "@timestamp:[2026-08-02T00:00:00.000Z TO 2026-08-11T00:00:00.000Z]"}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-query-string-field
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      `@timestamp:x` names a field; the tokeniser used to read it as a bare word and search every field.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 20, "sort": [{"name": "asc"}], "_source": ["name"], "query": {"query_string": {"query": "host:srv-2"}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-sorted-hits-carry-sort-values
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A sorted hit carries the sort array a client pages with, and a sorted search is not a scored one.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 2, "sort": [{"@timestamp": "desc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-search-after-page-two
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      The second page, resumed from the first page's last sort value.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 2, "sort": [{"@timestamp": "desc"}], "search_after": [1786266000000], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-missing-values-sort-last-desc
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A document without the sort field goes last whichever way the sort runs; descending used to lead with it.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 20, "sort": [{"@timestamp": "desc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-missing-values-sort-last-asc
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      The same, ascending.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 20, "sort": [{"@timestamp": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-missing-values-first
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      `missing: _first` puts it at the front instead.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 20, "sort": [{"@timestamp": {"order": "desc", "missing": "_first"}}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-agg-terms
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A terms breakdown, ordered by count then key.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "aggs": {"by_host": {"terms": {"field": "host"}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-agg-date-histogram-days
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      Every interval between the first and the last, empty ones drawn at zero — they used to be left out, so a chart skipped quiet days.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "aggs": {"per_day": {"date_histogram": {"field": "@timestamp", "calendar_interval": "1d"}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-agg-date-histogram-min-doc-count
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      `min_doc_count` suppresses them again.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "aggs": {"per_day": {"date_histogram": {"field": "@timestamp", "calendar_interval": "1d", "min_doc_count": 1}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-agg-date-histogram-week
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A calendar week begins on Monday, not on the weekday the epoch fell on.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "aggs": {"per_week": {"date_histogram": {"field": "@timestamp", "calendar_interval": "1w"}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-agg-date-histogram-month
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      And a calendar month is a month, not thirty days.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "aggs": {"per_month": {"date_histogram": {"field": "@timestamp", "calendar_interval": "1M"}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-agg-date-histogram-fixed
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A fixed interval is anchored on the epoch instead.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "aggs": {"per": {"date_histogram": {"field": "@timestamp", "fixed_interval": "36h"}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-agg-metrics-are-doubles
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      Every numeric metric is a double, even one that divides evenly.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "aggs": {"a": {"avg": {"field": "sev"}}, "s": {"sum": {"field": "sev"}}, "mn": {"min": {"field": "sev"}}, "mx": {"max": {"field": "sev"}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-agg-stats
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      `stats` reports a count as an int and the rest as doubles.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "aggs": {"s": {"stats": {"field": "sev"}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-agg-range-bucket-keys
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A range bucket's key renders its bounds as doubles.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "aggs": {"r": {"range": {"field": "sev", "ranges": [{"to": 25}, {"from": 25, "to": 45}, {"from": 45}]}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-agg-nested
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A metric under a bucket.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "aggs": {"by_host": {"terms": {"field": "host"}, "aggs": {"avg_sev": {"avg": {"field": "sev"}}}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-track-total-hits-cap
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A capped total says so with `relation: gte` rather than reporting an exact count.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "track_total_hits": 2}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-track-total-hits-false
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      And `false` reports no total at all.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "track_total_hits": false}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-count-endpoint
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      `_count` has its own envelope.
+    request:
+      method: POST
+      path: /${seed_index}/_count
+      content: '{"query": {"match_all": {}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  # ── Kibana: what a _find query is allowed to say (2.3.0) ───────────────
+  #
+  # Kibana validates the whole query string before it looks at any data.
+  # mockdr accepted almost all of this silently, which is the failure mode
+  # the harness exists to catch: a 200 that answers a question nobody asked.
+
+  - id: kbn-cases-find-perpage-too-high
+    endpoint: kibana
+    why: >
+      Kibana caps a page at 100 and says so; mockdr served 101.
+    request:
+      method: GET
+      path: /api/cases/_find
+      query: {"perPage": "101"}
+      auth: basic
+
+  - id: kbn-cases-find-perpage-negative
+    endpoint: kibana
+    why: >
+      A negative page size reaches Elasticsearch, which reports it as [size].
+    request:
+      method: GET
+      path: /api/cases/_find
+      query: {"perPage": "-1"}
+      auth: basic
+
+  - id: kbn-cases-find-page-zero
+    endpoint: kibana
+    why: >
+      Page 0 is a negative window, reported as [from] with the offset it computed.
+    request:
+      method: GET
+      path: /api/cases/_find
+      query: {"page": "0"}
+      auth: basic
+
+  - id: kbn-cases-find-page-not-a-number
+    endpoint: kibana
+    why: >
+      A page that is not a number.
+    request:
+      method: GET
+      path: /api/cases/_find
+      query: {"page": "bad"}
+      auth: basic
+
+  - id: kbn-cases-find-sort-field-unknown
+    endpoint: kibana
+    why: >
+      A field this endpoint will not sort by; mockdr sorted by something else and answered 200.
+    request:
+      method: GET
+      path: /api/cases/_find
+      query: {"sortField": "nope"}
+      auth: basic
+
+  - id: kbn-cases-find-sort-field-owner
+    endpoint: kibana
+    why: >
+      A perfectly good case field that is still not sortable here.
+    request:
+      method: GET
+      path: /api/cases/_find
+      query: {"sortField": "owner"}
+      auth: basic
+
+  - id: kbn-cases-find-sort-order-unknown
+    endpoint: kibana
+    why: >
+      A direction that is neither asc nor desc.
+    request:
+      method: GET
+      path: /api/cases/_find
+      query: {"sortOrder": "sideways"}
+      auth: basic
+
+  - id: kbn-cases-find-severity-unknown
+    endpoint: kibana
+    why: >
+      mockdr answered 200 with no cases, which a client reads as there being none rather than as the typo it is.
+    request:
+      method: GET
+      path: /api/cases/_find
+      query: {"severity": "nonsense"}
+      auth: basic
+
+  - id: kbn-cases-find-status-unknown
+    endpoint: kibana
+    why: >
+      The same for status.
+    request:
+      method: GET
+      path: /api/cases/_find
+      query: {"status": "nonsense"}
+      auth: basic
+
+  - id: kbn-cases-find-unknown-key
+    endpoint: kibana
+    why: >
+      A query key the endpoint does not have.
+    request:
+      method: GET
+      path: /api/cases/_find
+      query: {"nosuchparam": "1"}
+      auth: basic
+
+  - id: kbn-cases-find-unknown-keys
+    endpoint: kibana
+    why: >
+      Two of them, named together.
+    request:
+      method: GET
+      path: /api/cases/_find
+      query: {"nosuchparam": "1", "another": "2"}
+      auth: basic
+
+  - id: kbn-cases-find-several-problems
+    endpoint: kibana
+    why: >
+      Kibana reports every value it could not accept, joined, in its codec's order.
+    request:
+      method: GET
+      path: /api/cases/_find
+      query: {"status": "bad", "sortField": "bad"}
+      auth: basic
+
+  - id: kbn-cases-find-cap-after-values
+    endpoint: kibana
+    why: >
+      And appends the page-size cap after those.
+    request:
+      method: GET
+      path: /api/cases/_find
+      query: {"perPage": "101", "sortOrder": "bad"}
+      auth: basic
+
+  - id: kbn-cases-find-sort-field-allowed
+    endpoint: kibana
+    why: >
+      A sort this endpoint does take, compared as a shape. It is the only
+      probe that reaches a case object, and it is how the members mockdr was
+      missing — comments, customFields, category, duration, external_service
+      — were found, along with an `alert_ids` no real case carries.
+    # What each install's cases happen to hold: whether any was ever closed
+    # or updated, and what its creator's directory entry says. The members
+    # around them are the shape this compares. It assumes the real install
+    # starts empty, as the whole harness does — a Kibana left dirty by an
+    # earlier run reports its leftovers here rather than a defect.
+    ignore_paths:
+      - $.cases[*].status
+      - $.cases[*].closed_at
+      - $.cases[*].closed_by
+      - $.cases[*].updated_at
+      - $.cases[*].updated_by
+      - $.cases[*].created_by
+      - $.count_open_cases
+      - $.count_in_progress_cases
+      - $.count_closed_cases
+      - $.total
+    request:
+      method: GET
+      path: /api/cases/_find
+      query: {"sortField": "title", "sortOrder": "asc"}
+      auth: basic
+
+  - id: kbn-cases-delete-no-ids
+    endpoint: kibana
+    why: >
+      Deleting with no ids at all. mockdr read them from the body and
+      answered 204 either way, so a client sending the documented form
+      deleted nothing here and everything there.
+    request:
+      method: DELETE
+      path: /api/cases
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-cases-delete-unknown-id
+    endpoint: kibana
+    why: A saved object that is not there is a 404 naming it, not a silent success.
+    request:
+      method: DELETE
+      path: /api/cases
+      query: {ids: '["no-such-case"]'}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-cases-delete-ids-not-an-array
+    endpoint: kibana
+    why: The ids parameter names the JSON type it got, the way JavaScript names it.
+    request:
+      method: DELETE
+      path: /api/cases
+      query: {ids: '"x"'}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  # ── Kibana: the rules API validates in a different dialect (2.3.0) ─────
+  #
+  # Same shape of endpoint, different validator: zod rather than io-ts, its
+  # own wording, no page cap, unknown keys accepted — and one rule the
+  # schema cannot express, which arrives in an envelope of its own.
+
+  - id: kbn-rules-find-per-page-negative
+    endpoint: kibana
+    why: >
+      The rules API validates with zod, not the io-ts the Cases API uses, so it words the same complaint differently.
+    request:
+      method: GET
+      path: /api/detection_engine/rules/_find
+      query: {"per_page": "-1"}
+      auth: basic
+
+  - id: kbn-rules-find-page-below-one
+    endpoint: kibana
+    why: >
+      Its lower bound for a page is 1, and it says so in zod's wording.
+    request:
+      method: GET
+      path: /api/detection_engine/rules/_find
+      query: {"page": "0"}
+      auth: basic
+
+  - id: kbn-rules-find-page-not-a-number
+    endpoint: kibana
+    why: >
+      zod calls that nan.
+    request:
+      method: GET
+      path: /api/detection_engine/rules/_find
+      query: {"page": "bad"}
+      auth: basic
+
+  - id: kbn-rules-find-sort-field-unknown
+    endpoint: kibana
+    why: >
+      The enum error lists every spelling this endpoint sorts by.
+    request:
+      method: GET
+      path: /api/detection_engine/rules/_find
+      query: {"sort_field": "nope"}
+      auth: basic
+
+  - id: kbn-rules-find-sort-order-unknown
+    endpoint: kibana
+    why: >
+      mockdr accepted this and sorted the other way round without saying so.
+    request:
+      method: GET
+      path: /api/detection_engine/rules/_find
+      query: {"sort_order": "sideways"}
+      auth: basic
+
+  - id: kbn-rules-find-sort-field-alone
+    endpoint: kibana
+    why: >
+      A sort_field without its sort_order: a pairing Kibana refuses, in an envelope of its own.
+    request:
+      method: GET
+      path: /api/detection_engine/rules/_find
+      query: {"sort_field": "name"}
+      auth: basic
+
+  - id: kbn-rules-find-sort-order-alone
+    endpoint: kibana
+    why: >
+      And the other half of the same pair.
+    request:
+      method: GET
+      path: /api/detection_engine/rules/_find
+      query: {"sort_order": "asc"}
+      auth: basic
+
+  - id: kbn-rules-find-several-problems
+    endpoint: kibana
+    why: >
+      Joined with commas, in the schema's field order.
+    request:
+      method: GET
+      path: /api/detection_engine/rules/_find
+      query: {"page": "0", "per_page": "-1"}
+      auth: basic
+
+  - id: kbn-rules-find-sort-pair-whole
+    endpoint: kibana
+    why: >
+      A whole pair runs. Compared as a shape: the two installs hold different rules.
+    request:
+      method: GET
+      path: /api/detection_engine/rules/_find
+      query: {"sort_field": "name", "sort_order": "asc"}
+      auth: basic
+    ignore_paths:
+      - $.data
+      - $.total
+      - $.page
+      - $.perPage
+
+  - id: kbn-rules-find-unknown-key-accepted
+    endpoint: kibana
+    why: >
+      Unlike the Cases API, this one takes a key it does not know.
+    request:
+      method: GET
+      path: /api/detection_engine/rules/_find
+      query: {"nosuchparam": "1"}
+      auth: basic
+    ignore_paths:
+      - $.data
+      - $.total
+      - $.page
+      - $.perPage
+
+  - id: kbn-rules-find-per-page-uncapped
+    endpoint: kibana
+    why: >
+      And has no page cap.
+    request:
+      method: GET
+      path: /api/detection_engine/rules/_find
+      query: {"per_page": "101"}
+      auth: basic
+    ignore_paths:
+      - $.data
+      - $.total
+      - $.page
+      - $.perPage
+
+  # ── Kibana: what a case may be created with (2.3.0) ────────────────────
+  #
+  # mockdr checked which members were present and nothing else, so a case
+  # with a severity outside the enum was created and nobody learned of it.
+
+  - id: kbn-case-create-bad-severity
+    endpoint: kibana
+    why: >
+      A severity outside the enum. mockdr created the case and said nothing.
+    request:
+      method: POST
+      path: /api/cases
+      json: {"title": "probe", "description": "d", "tags": [], "connector": {"id": "none", "name": "none", "type": ".none", "fields": null}, "settings": {"syncAlerts": false}, "owner": "securitySolution", "severity": "nonsense"}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-case-create-status-in-body
+    endpoint: kibana
+    why: >
+      A case is created open; asking for another state is an unknown key, not a state to honour.
+    request:
+      method: POST
+      path: /api/cases
+      json: {"title": "probe", "description": "d", "tags": [], "connector": {"id": "none", "name": "none", "type": ".none", "fields": null}, "settings": {"syncAlerts": false}, "owner": "securitySolution", "status": "open"}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-case-create-unknown-key
+    endpoint: kibana
+    why: >
+      A member the codec does not have.
+    request:
+      method: POST
+      path: /api/cases
+      json: {"title": "probe", "description": "d", "tags": [], "connector": {"id": "none", "name": "none", "type": ".none", "fields": null}, "settings": {"syncAlerts": false}, "owner": "securitySolution", "nosuchfield": "x"}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-case-create-title-not-a-string
+    endpoint: kibana
+    why: >
+      A member of the wrong type.
+    request:
+      method: POST
+      path: /api/cases
+      json: {"title": 5, "description": "d", "tags": [], "connector": {"id": "none", "name": "none", "type": ".none", "fields": null}, "settings": {"syncAlerts": false}, "owner": "securitySolution"}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-case-create-tags-not-a-list
+    endpoint: kibana
+    why: >
+      And another.
+    request:
+      method: POST
+      path: /api/cases
+      json: {"title": "probe", "description": "d", "tags": "a", "connector": {"id": "none", "name": "none", "type": ".none", "fields": null}, "settings": {"syncAlerts": false}, "owner": "securitySolution"}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-case-create-several-problems
+    endpoint: kibana
+    why: >
+      Reported together, in the codec's own order.
+    request:
+      method: POST
+      path: /api/cases
+      json: {"title": 5, "description": "d", "tags": "a", "connector": {"id": "none", "name": "none", "type": ".none", "fields": null}, "settings": {"syncAlerts": false}, "owner": "securitySolution", "severity": "x"}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-case-create-unknown-owner
+    endpoint: kibana
+    why: >
+      An owner outside the plugins that own cases: a 403, where every other failure here is a 400.
+    request:
+      method: POST
+      path: /api/cases
+      json: {"title": "probe", "description": "d", "tags": [], "connector": {"id": "none", "name": "none", "type": ".none", "fields": null}, "settings": {"syncAlerts": false}, "owner": "nosuchowner"}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-case-create-empty-body
+    endpoint: kibana
+    why: >
+      Every required member missing at once.
+    request:
+      method: POST
+      path: /api/cases
+      json: {}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  # ── Kibana: exception lists, in a dialect of their own (2.3.0) ─────────
+  #
+  # io-ts again, but every message carries the `[request query]` or
+  # `[request body]` prefix the Cases API leaves off — and paging starts
+  # at 1 rather than 0.
+
+  - id: kbn-exception-find-page-zero
+    endpoint: kibana
+    why: >
+      Paging starts at 1 here, and a value below it is a value error rather than an empty page.
+    request:
+      method: GET
+      path: /api/exception_lists/_find
+      query: {"page": "0"}
+      auth: basic
+
+  - id: kbn-exception-find-per-page-zero
+    endpoint: kibana
+    why: >
+      So is a per_page of 0, which the Cases API takes.
+    request:
+      method: GET
+      path: /api/exception_lists/_find
+      query: {"per_page": "0"}
+      auth: basic
+
+  - id: kbn-exception-find-per-page-not-a-number
+    endpoint: kibana
+    why: >
+      A page size that is not a number.
+    request:
+      method: GET
+      path: /api/exception_lists/_find
+      query: {"per_page": "abc"}
+      auth: basic
+
+  - id: kbn-exception-find-namespace-unknown
+    endpoint: kibana
+    why: >
+      A namespace Kibana does not have; mockdr answered 200.
+    request:
+      method: GET
+      path: /api/exception_lists/_find
+      query: {"namespace_type": "nonsense"}
+      auth: basic
+
+  - id: kbn-exception-find-sort-field-unknown
+    endpoint: kibana
+    why: >
+      A field the saved object is not indexed on, refused by the search with a message of its own.
+    request:
+      method: GET
+      path: /api/exception_lists/_find
+      query: {"sort_field": "nope"}
+      auth: basic
+
+  - id: kbn-exception-find-sort-order-unknown
+    endpoint: kibana
+    why: >
+      A direction that is neither asc nor desc.
+    request:
+      method: GET
+      path: /api/exception_lists/_find
+      query: {"sort_order": "bad"}
+      auth: basic
+
+  - id: kbn-exception-find-unknown-key
+    endpoint: kibana
+    why: >
+      A query key the endpoint does not have.
+    request:
+      method: GET
+      path: /api/exception_lists/_find
+      query: {"nosuchparam": "1"}
+      auth: basic
+
+  - id: kbn-exception-find-several-problems
+    endpoint: kibana
+    why: >
+      Reported together, in the codec's order, behind the prefix this endpoint uses.
+    request:
+      method: GET
+      path: /api/exception_lists/_find
+      query: {"page": "0", "per_page": "-1", "namespace_type": "x"}
+      auth: basic
+
+  - id: kbn-exception-find-per-page-uncapped
+    endpoint: kibana
+    why: >
+      There is no page cap here, where the Cases API refuses anything above
+      100. What the two installs happen to hold is not the point.
+    ignore_paths:
+      - $.data
+      - $.total
+    request:
+      method: GET
+      path: /api/exception_lists/_find
+      query: {"per_page": "101"}
+      auth: basic
+
+  - id: kbn-exception-create-empty
+    endpoint: kibana
+    why: >
+      Every required member missing at once.
+    request:
+      method: POST
+      path: /api/exception_lists
+      json: {}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-exception-create-bad-type
+    endpoint: kibana
+    why: >
+      A type outside the enum used to create a list here.
+    request:
+      method: POST
+      path: /api/exception_lists
+      json: {"name": "n", "description": "d", "list_id": "probe-bad", "type": "nonsense"}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-exception-create-unknown-key
+    endpoint: kibana
+    why: >
+      A member the codec does not have.
+    request:
+      method: POST
+      path: /api/exception_lists
+      json: {"name": "n", "description": "d", "list_id": "probe-key", "type": "detection", "nosuch": 1}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-exception-create-name-not-a-string
+    endpoint: kibana
+    why: >
+      A member of the wrong type.
+    request:
+      method: POST
+      path: /api/exception_lists
+      json: {"name": 5, "description": "d", "list_id": "probe-name", "type": "detection"}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-exception-get-no-params
+    endpoint: kibana
+    why: Neither id nor list_id given.
+    request:
+      method: GET
+      path: /api/exception_lists
+      auth: basic
+
+  - id: kbn-exception-get-missing
+    endpoint: kibana
+    why: An id that names no list; mockdr worded the 404 its own way.
+    request:
+      method: GET
+      path: /api/exception_lists
+      query: {id: "no-such-list"}
+      auth: basic
+
+  # ── Kibana: the Endpoint routes, in a fourth dialect (2.3.0) ───────────
+  #
+  # @kbn/config-schema: it names the member in the bracket, stops at the
+  # first failure, refuses a key it has no definition for, and counts pages
+  # from 0. Only the validation is compared — the response actions
+  # themselves need an Enterprise licence, and the 403 a Basic install
+  # answers with is its licence, not the API's contract.
+
+  - id: kbn-endpoint-metadata-page-negative
+    endpoint: kibana
+    why: >
+      The page counts from 0 here, and a value below it is refused in a fourth dialect again: @kbn/config-schema, which names the member in the bracket.
+    request:
+      method: GET
+      path: /api/endpoint/metadata
+      query: {"page": "-1"}
+      auth: basic
+
+  - id: kbn-endpoint-metadata-page-size-zero
+    endpoint: kibana
+    why: >
+      The page size has both bounds.
+    request:
+      method: GET
+      path: /api/endpoint/metadata
+      query: {"pageSize": "0"}
+      auth: basic
+
+  - id: kbn-endpoint-metadata-page-size-too-large
+    endpoint: kibana
+    why: >
+      And the upper one.
+    request:
+      method: GET
+      path: /api/endpoint/metadata
+      query: {"pageSize": "10001"}
+      auth: basic
+
+  - id: kbn-endpoint-metadata-page-size-not-a-number
+    endpoint: kibana
+    why: >
+      A number that is not one names the type it got.
+    request:
+      method: GET
+      path: /api/endpoint/metadata
+      query: {"pageSize": "abc"}
+      auth: basic
+
+  - id: kbn-endpoint-metadata-host-statuses-scalar
+    endpoint: kibana
+    why: >
+      An array member given a scalar.
+    request:
+      method: GET
+      path: /api/endpoint/metadata
+      query: {"hostStatuses": "healthy"}
+      auth: basic
+
+  - id: kbn-endpoint-metadata-sort-field-unknown
+    endpoint: kibana
+    why: >
+      A union lists every value it would equal, one line each.
+    request:
+      method: GET
+      path: /api/endpoint/metadata
+      query: {"sortField": "x"}
+      auth: basic
+
+  - id: kbn-endpoint-metadata-sort-direction-unknown
+    endpoint: kibana
+    why: >
+      The same, with two.
+    request:
+      method: GET
+      path: /api/endpoint/metadata
+      query: {"sortDirection": "x"}
+      auth: basic
+
+  - id: kbn-endpoint-metadata-unknown-key
+    endpoint: kibana
+    why: >
+      A key the schema has no definition for; mockdr took four filters Kibana does not declare.
+    request:
+      method: GET
+      path: /api/endpoint/metadata
+      query: {"nosuch": "1"}
+      auth: basic
+
+  - id: kbn-endpoint-metadata-first-failure-only
+    endpoint: kibana
+    why: >
+      config-schema stops at the first failure rather than joining them, as the io-ts endpoints do.
+    request:
+      method: GET
+      path: /api/endpoint/metadata
+      query: {"page": "-1", "pageSize": "0"}
+      auth: basic
+
+  - id: kbn-endpoint-isolate-no-ids
+    endpoint: kibana
+    why: >
+      A response action needs at least one endpoint; mockdr reported this as a 404 about an endpoint rather than a 400 about the request.
+    request:
+      method: POST
+      path: /api/endpoint/action/isolate
+      json: {}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-endpoint-isolate-empty-ids
+    endpoint: kibana
+    why: >
+      An array that is there but empty.
+    request:
+      method: POST
+      path: /api/endpoint/action/isolate
+      json: {"endpoint_ids": []}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-endpoint-isolate-ids-not-an-array
+    endpoint: kibana
+    why: >
+      And one that is not an array at all.
+    request:
+      method: POST
+      path: /api/endpoint/action/isolate
+      json: {"endpoint_ids": "x"}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-endpoint-isolate-unknown-key
+    endpoint: kibana
+    why: >
+      A body key the schema has no definition for.
+    request:
+      method: POST
+      path: /api/endpoint/action/isolate
+      json: {"endpoint_ids": ["a"], "nosuch": 1}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-endpoint-isolate-comment-not-a-string
+    endpoint: kibana
+    why: >
+      A member of the wrong type.
+    request:
+      method: POST
+      path: /api/endpoint/action/isolate
+      json: {"endpoint_ids": ["a"], "comment": 5}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-endpoint-isolate-agent-type-unknown
+    endpoint: kibana
+    why: >
+      A union again, in the body this time.
+    request:
+      method: POST
+      path: /api/endpoint/action/isolate
+      json: {"endpoint_ids": ["a"], "agent_type": "x"}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-endpoint-action-status-no-ids
+    endpoint: kibana
+    why: >
+      agent_ids is required; mockdr answered with an empty list, which reads
+      as nothing pending.
+    request:
+      method: GET
+      path: /api/endpoint/action_status
+      auth: basic
+
+  # ── The query clauses a SIEM client sends (2.3.1) ───────────────────────
+  #
+  # Every one of these was "unknown query" in mockdr, so a detection rule or
+  # a Kibana search bar using one got a 400 here and hits from the cluster.
+  # Each is sorted by `name` and asks for that field alone, so the rows are
+  # comparable without depending on the scoring order Lucene returns them in.
+  #
+  # The seed carries a `message` text field and a `tags` keyword array for
+  # exactly these: a term-level query reads a keyword whole and a text field
+  # token by token, and that difference is what the pairs below pin.
+
+  - id: es-prefix-keyword
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A keyword prefix compares the whole value.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"prefix": {"host": "srv-"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-prefix-text
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A text prefix compares a token, so `log` finds `login`.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"prefix": {"message": "log"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-regexp-anchored
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      Lucene anchors a regexp: `srv` alone matches nothing.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"regexp": {"host": "srv"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-regexp-keyword
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      Anchored, it matches the whole value.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"regexp": {"host": "srv-[0-9]"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-regexp-text
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      And on a text field it matches a token.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"regexp": {"message": "login"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-wildcard-case
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      wildcard is case-sensitive on a keyword.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"wildcard": {"host": "SRV-*"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-wildcard-case-insensitive
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      Unless the clause asks for the other behaviour.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"wildcard": {"host": {"value": "SRV-*", "case_insensitive": true}}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-fuzzy-auto
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      AUTO allows no edits below three characters.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"fuzzy": {"host": {"value": "srx"}}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-fuzzy-one-edit
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      One edit away from the value matches.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"fuzzy": {"host": {"value": "srv-9", "fuzziness": 1}}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-ids
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      `ids` selects by _id, which the mock could not read at all.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"ids": {"values": ["a", "c"]}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-multi-match
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      One query over several fields.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"multi_match": {"query": "login", "fields": ["message", "host"]}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-multi-match-phrase
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      The phrase form needs the words in order.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"multi_match": {"query": "failed login", "fields": ["message"], "type": "phrase"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-simple-query-string
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      `|` is or, `-` excludes.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"simple_query_string": {"query": "login | malware", "fields": ["message"]}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-simple-query-string-exclude
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      The exclusion on its own.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"simple_query_string": {"query": "login -alice", "fields": ["message"]}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-match-phrase-prefix
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A phrase whose last word is a prefix.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"match_phrase_prefix": {"message": "failed log"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-match-bool-prefix
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      And the bool form, which takes the last word as one.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"match_bool_prefix": {"message": "log"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-minimum-should-match
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      How many of the terms have to match, which the mock ignored.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"match": {"message": {"query": "login failed malware", "minimum_should_match": "70%"}}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-constant-score
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      The wrapper that only fixes the score.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"constant_score": {"filter": {"term": {"host": "srv-1"}}}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-dis-max
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      The wrapper that matches any of its queries.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"dis_max": {"queries": [{"term": {"host": "srv-1"}}, {"term": {"host": "srv-2"}}]}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-terms-set
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      terms_set counts how many of the terms a document holds.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"terms_set": {"tags": {"terms": ["auth", "linux"], "minimum_should_match_script": {"source": "2"}}}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-exists-empty-array
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A field holding an empty array does not exist.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"query": {"exists": {"field": "tags"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-agg-missing
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      The `missing` aggregation: the documents without the field.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "aggs": {"m": {"missing": {"field": "@timestamp"}, "aggs": {"s": {"sum": {"field": "sev"}}}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-agg-top-hits
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      top_hits carries the ids the documents were indexed with.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "aggs": {"t": {"top_hits": {"size": 2, "_source": ["name"], "sort": [{"sev": "desc"}]}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  # ── Mappings and field capabilities (2.3.1) ─────────────────────────────
+  #
+  # mockdr took a client's `mappings` on PUT /{index} and threw them away, so
+  # `GET /{index}` said the index had no fields; `_field_caps` — what every
+  # Kibana data view asks for before it can draw anything — was not served at
+  # all. The seed index declares five fields and its documents introduce
+  # none, so both engines should report exactly the declared mapping.
+
+  - id: es-mapping-declared
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      The mapping the index was created with comes back.
+    request:
+      method: GET
+      path: /${seed_index}/_mapping
+      auth: basic
+
+  - id: es-mapping-in-get-index
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      GET /{index} reports the mapping too.
+    request:
+      method: GET
+      path: /${seed_index}
+      auth: basic
+
+  - id: es-mapping-one-field
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      One field, in the shape _mapping/field answers with.
+    request:
+      method: GET
+      path: /${seed_index}/_mapping/field/host
+      auth: basic
+
+  - id: es-mapping-unknown-field
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A field the index does not have reports nothing.
+    request:
+      method: GET
+      path: /${seed_index}/_mapping/field/nosuchfield
+      auth: basic
+
+  - id: es-field-caps
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      What each field is, and whether it can be aggregated.
+    request:
+      method: GET
+      path: /${seed_index}/_field_caps
+      query: {fields: 'host,message,sev,tags'}
+      auth: basic
+
+  - id: es-field-caps-body
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      The fields can be named in the body instead.
+    request:
+      method: POST
+      path: /${seed_index}/_field_caps
+      content: '{"fields": ["host"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-field-caps-missing-index
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      And a missing index is a 404, not an empty answer.
+    request:
+      method: GET
+      path: /no-such-index-xyz/_field_caps
+      query: {fields: '*'}
+      auth: basic
+
+  - id: es-agg-terms-on-text
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A terms aggregation over a text field: fielddata is off, so a cluster refuses it where the mock grouped by the whole sentence.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "aggs": {"a": {"terms": {"field": "message"}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-agg-terms-on-keyword-subfield
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      The keyword subfield it tells you to use instead.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "aggs": {"a": {"terms": {"field": "message.keyword"}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-sort-on-text
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      Sorting on a text field is refused for the same reason aggregating on one is.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 3, "sort": [{"message": "asc"}]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-sort-on-unmapped
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      And a field the mapping does not have is refused by the shard that would sort it.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 3, "sort": [{"nosuchfield": "asc"}]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-sort-unmapped-type
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      Unless the client says what type to assume.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 3, "sort": [{"nosuchfield": {"order": "asc", "unmapped_type": "long"}}, {"name": "asc"}], "_source": ["name"]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  # ── Aliases, multi-search and the rest of the surface (2.3.1) ───────────
+  #
+  # An endpoint sweep against the real cluster found these missing: every
+  # alias call was a 404, `_msearch` — what Kibana sends for almost every
+  # panel — fell through to the 404 handler, and a scrolled search came back
+  # without a scroll id, so a fetch stopped after its first page with nothing
+  # to say why. These read the seeded index, so they sit before the writes.
+
+  - id: es-msearch
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      Several searches in one request, each with its own status.
+    request:
+      method: POST
+      path: /${seed_index}/_msearch
+      content: "{\"index\": \"conformance-seeded\"}\n{\"query\": {\"match_all\": {}}, \"size\": 0}\n{\"index\": \"conformance-seeded\"}\n{\"query\": {\"term\": {\"host\": \"srv-1\"}}, \"size\": 0}\n"
+      headers: {Content-Type: application/x-ndjson}
+      auth: basic
+
+  - id: es-msearch-one-fails
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A body that will not parse fails the whole request, where a shard failure belongs to its own search.
+    request:
+      method: POST
+      path: /_msearch
+      content: "{\"index\": \"conformance-seeded\"}\n{\"query\": {\"nosuchquery\": {}}}\n{\"index\": \"conformance-seeded\"}\n{\"query\": {\"match_all\": {}}, \"size\": 0}\n"
+      headers: {Content-Type: application/x-ndjson}
+      auth: basic
+
+  - id: es-analyze
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      The tokens a standard analyser makes.
+    request:
+      method: POST
+      path: /${seed_index}/_analyze
+      content: '{"text": "srv-1, 10.0.0.1 FAILED"}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-analyze-keyword-field
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A keyword field keeps the whole value.
+    request:
+      method: POST
+      path: /${seed_index}/_analyze
+      content: '{"text": "a B", "field": "host"}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-analyze-no-text
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      And text is required.
+    request:
+      method: POST
+      path: /${seed_index}/_analyze
+      content: '{}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-validate-query
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      Whether a query would run.
+    request:
+      method: POST
+      path: /${seed_index}/_validate/query
+      content: '{"query": {"term": {"host": "srv-1"}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-validate-query-bad
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      One that would not, which answers with nothing else.
+    request:
+      method: POST
+      path: /${seed_index}/_validate/query
+      content: '{"query": {"nosuchquery": {}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-terms-enum
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      The values of a field, for an autocomplete.
+    request:
+      method: POST
+      path: /${seed_index}/_terms_enum
+      content: '{"field": "host"}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-terms-enum-prefix
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      Narrowed by a prefix.
+    request:
+      method: POST
+      path: /${seed_index}/_terms_enum
+      content: '{"field": "host", "string": "srv-1"}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-terms-enum-text
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A text field has nothing to enumerate, and that is not an error.
+    request:
+      method: POST
+      path: /${seed_index}/_terms_enum
+      content: '{"field": "message"}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-settings
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      The settings half of an index.
+    request:
+      method: GET
+      path: /${seed_index}/_settings
+      auth: basic
+
+  # ── The rest of the platform surface (2.3.1) ────────────────────────────
+  #
+  # What a client calls *around* the work: it lists the saved objects and
+  # data views to find out what it can search, reads Fleet's policies and
+  # readiness, and — where it only reaches Kibana — talks to Elasticsearch
+  # through the console proxy. `_cat` is here too: every one of those
+  # endpoints answers a *table*, and mockdr answered json regardless.
+
+  - id: kbn-saved-objects-find
+    endpoint: kibana
+    why: >
+      Saved objects of a type.
+    request:
+      method: GET
+      path: /api/saved_objects/_find
+      query: {type: 'index-pattern'}
+      auth: basic
+
+  - id: kbn-saved-objects-no-type
+    endpoint: kibana
+    why: >
+      The type is required, in the config schema's words.
+    request:
+      method: GET
+      path: /api/saved_objects/_find
+      auth: basic
+
+  - id: kbn-data-views
+    endpoint: kibana
+    why: >
+      The data views a space defines.
+    request:
+      method: GET
+      path: /api/data_views
+      auth: basic
+
+  - id: kbn-fleet-agent-policies
+    endpoint: kibana
+    why: >
+      The policies agents are enrolled into.
+    request:
+      method: GET
+      path: /api/fleet/agent_policies
+      auth: basic
+
+  - id: kbn-timelines
+    endpoint: kibana
+    why: >
+      The Security Solution timelines a space holds.
+    request:
+      method: GET
+      path: /api/timelines
+      auth: basic
+
+  - id: kbn-timeline-missing
+    endpoint: kibana
+    why: >
+      A timeline that is not there is an empty object.
+    request:
+      method: GET
+      path: /api/timeline
+      query: {id: 'no-such-timeline'}
+      auth: basic
+
+  - id: kbn-notes
+    endpoint: kibana
+    why: >
+      The notes attached to timelines and events.
+    request:
+      method: GET
+      path: /api/note
+      auth: basic
+
+  - id: kbn-cases-configure
+    endpoint: kibana
+    why: >
+      The case connectors a space configures.
+    request:
+      method: GET
+      path: /api/cases/configure
+      auth: basic
+
+  - id: kbn-osquery-packs
+    endpoint: kibana
+    why: >
+      The Osquery packs it defines.
+    request:
+      method: GET
+      path: /api/osquery/packs
+      auth: basic
+
+  - id: kbn-console-proxy-no-path
+    endpoint: kibana
+    why: >
+      The console proxy needs a path, and says so the way its schema does.
+    request:
+      method: POST
+      path: /api/console/proxy
+      query: {method: 'GET'}
+      auth: basic
+
+  - id: es-cat-indices-text
+    endpoint: search
+    why: >
+      `_cat` answers a table, which is what it is for.
+    request:
+      method: GET
+      path: /_cat/indices
+      query: {v: 'true'}
+      auth: basic
+
+  - id: es-cat-health-text
+    endpoint: search
+    why: >
+      The same for the health line.
+    request:
+      method: GET
+      path: /_cat/health
+      auth: basic
+
+  - id: kbn-endpoint-metadata-listing
+    endpoint: kibana
+    why: >
+      The successful listing, which no probe covered: the envelope echoes the page it was asked for and the sort it applied.
+    request:
+      method: GET
+      path: /api/endpoint/metadata
+      query: {"page": "1", "pageSize": "2"}
+      auth: basic
+
+  - id: kbn-endpoint-metadata-sorted
+    endpoint: kibana
+    why: >
+      And the sort it was given, echoed back.
+    request:
+      method: GET
+      path: /api/endpoint/metadata
+      query: {"sortField": "metadata.host.hostname", "sortDirection": "asc"}
+      auth: basic
+
+  # ── Writes (2.3.1) ──────────────────────────────────────────────────────
+  #
+  # Last in the file on purpose: these change the seeded documents, so every
+  # probe that reads them runs first. Both engines start from the same six
+  # documents and get the same requests in the same order, so the answers
+  # stay comparable.
+  #
+  # `_update`, `_update_by_query`, `_delete_by_query`, `_source` and the
+  # maintenance calls were not served at all — a client closing a signal or
+  # refreshing after a write got a 404 here and a write from the cluster.
+
+  - id: es-update-doc
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A partial document is merged into the one that is there.
+    request:
+      method: POST
+      path: /${seed_index}/_update/a
+      query: {refresh: 'true'}
+      content: '{"doc": {"sev": 99}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-update-source-after
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      And the document reads back changed.
+    request:
+      method: GET
+      path: /${seed_index}/_source/a
+      auth: basic
+
+  - id: es-update-noop
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      Writing the same value again is a noop, and no shard works.
+    request:
+      method: POST
+      path: /${seed_index}/_update/a
+      query: {refresh: 'true'}
+      content: '{"doc": {"sev": 99}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-update-missing
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A document that is not there is a 404 that names it.
+    request:
+      method: POST
+      path: /${seed_index}/_update/zz
+      content: '{"doc": {"sev": 1}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-update-upsert
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      doc_as_upsert creates it instead.
+    request:
+      method: POST
+      path: /${seed_index}/_update/upserted
+      query: {refresh: 'true'}
+      content: '{"doc": {"sev": 1}, "doc_as_upsert": true}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-update-script
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      The assignment a SIEM writes.
+    request:
+      method: POST
+      path: /${seed_index}/_update/b
+      query: {refresh: 'true'}
+      content: '{"script": {"source": "ctx._source.name = ''renamed''"}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-update-script-params
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      With a parameter, and a compound assignment.
+    request:
+      method: POST
+      path: /${seed_index}/_update/b
+      query: {refresh: 'true'}
+      content: '{"script": {"source": "ctx._source.sev = params.v", "params": {"v": 42}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-update-by-query
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      Every document a query matches.
+    request:
+      method: POST
+      path: /${seed_index}/_update_by_query
+      query: {refresh: 'true'}
+      content: '{"query": {"term": {"host": "srv-2"}}, "script": {"source": "ctx._source.name = ''grouped''"}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-update-by-query-no-match
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      And one that matches nothing.
+    request:
+      method: POST
+      path: /${seed_index}/_update_by_query
+      content: '{"query": {"term": {"host": "nope"}}, "script": {"source": "ctx._source.name = ''x''"}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-source
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      The _source alone, which is what most clients want.
+    request:
+      method: GET
+      path: /${seed_index}/_source/c
+      auth: basic
+
+  - id: es-source-missing
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A document that is not there.
+    request:
+      method: GET
+      path: /${seed_index}/_source/zz
+      auth: basic
+
+  - id: es-refresh
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      The call an ingest script makes after writing.
+    request:
+      method: POST
+      path: /${seed_index}/_refresh
+      auth: basic
+
+  - id: es-delete-by-query
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      Deleting everything a query matches.
+    request:
+      method: POST
+      path: /${seed_index}/_delete_by_query
+      query: {refresh: 'true'}
+      content: '{"query": {"term": {"host": "srv-3"}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-count-after-delete
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      The count that proves it happened.
+    request:
+      method: GET
+      path: /${seed_index}/_count
+      auth: basic
+
+  # ── Kibana: alerting, actions and identity (2.3.1) ──────────────────────
+  #
+  # An endpoint sweep found every one of these answering 404 here and 200 on
+  # a running Kibana. The rule-type catalogue, the licence and the task
+  # manager's health are captured from a running instance rather than typed
+  # out, because a client reads deep into each — and the task manager's own
+  # numbers move between runs, which is why only its shape is compared.
+
+  - id: kbn-alerting-health
+    endpoint: kibana
+    why: >
+      Whether the framework can run rules at all.
+    request:
+      method: GET
+      path: /api/alerting/_health
+      auth: basic
+
+  - id: kbn-alerting-rule-types
+    endpoint: kibana
+    why: >
+      The kinds of rule a deployment can run, read deep into.
+    request:
+      method: GET
+      path: /api/alerting/rule_types
+      auth: basic
+
+  - id: kbn-alerting-rules-find
+    endpoint: kibana
+    why: >
+      The rules it holds.
+    request:
+      method: GET
+      path: /api/alerting/rules/_find
+      query: {per_page: '1'}
+      auth: basic
+
+  - id: kbn-actions-connectors
+    endpoint: kibana
+    why: >
+      The connectors a rule acts through.
+    request:
+      method: GET
+      path: /api/actions/connectors
+      auth: basic
+
+  - id: kbn-actions-connector-types
+    endpoint: kibana
+    why: >
+      And their kinds, each carrying the licence it needs.
+    request:
+      method: GET
+      path: /api/actions/connector_types
+      auth: basic
+
+  - id: kbn-security-me
+    endpoint: kibana
+    why: >
+      Who Kibana thinks the caller is.
+    request:
+      method: GET
+      path: /internal/security/me
+      auth: basic
+
+  - id: kbn-licensing-info
+    endpoint: kibana
+    why: >
+      The licence, and which features it allows.
+    request:
+      method: GET
+      path: /api/licensing/info
+      auth: basic
+
+  - id: kbn-lists-find
+    endpoint: kibana
+    why: >
+      The value lists an exception can point at.
+    request:
+      method: GET
+      path: /api/lists/_find
+      auth: basic
+
+  - id: kbn-exception-items-missing-list
+    endpoint: kibana
+    why: >
+      A find against a list that is not there: a 404 in the Security Solution's envelope, where the mock said the list exists and holds nothing.
+    request:
+      method: GET
+      path: /api/exception_lists/items/_find
+      query: {list_id: 'no-such-list', namespace_type: 'single'}
+      auth: basic
+
+  - id: kbn-case-comment-add
+    endpoint: kibana
+    needs_seed: true
+    why: >
+      A comment write is answered with the *case*, comments and all — not
+      with the comment. mockdr answered with the comment, so a client that
+      read the answer as a case found none of its fields.
+    request:
+      method: POST
+      path: /api/cases/${seed_case}/comments
+      json: {type: user, comment: conformance-probe-second, owner: securitySolution}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-comment-patch-with-a-stale-version
+    endpoint: kibana
+    needs_seed: true
+    compare: values
+    why: >
+      A comment carries an optimistic-concurrency token like its case, and
+      mockdr never checked it: two people editing one comment both
+      succeeded, and the second silently replaced the first. The refusal
+      names the *case*, which is Kibana's own wording.
+    request:
+      method: PATCH
+      path: /api/cases/${seed_case}/comments
+      json: {id: "${seed_comment}", version: "WzAsMF0=",
+             type: user, comment: zzz-stale, owner: securitySolution}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-comment-that-is-not-there
+    endpoint: kibana
+    needs_seed: true
+    compare: values
+    why: >
+      And a comment that does not exist is named as the saved object Kibana
+      could not load, not as the thing a reader would call it.
+    request:
+      method: DELETE
+      path: /api/cases/${seed_case}/comments/00000000-0000-0000-0000-000000000001
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-case-comment-delete
+    endpoint: kibana
+    needs_seed: true
+    why: >
+      And a comment is deleted with 204 and no body at all, not with a 200
+      carrying `null`.
+    request:
+      method: DELETE
+      path: /api/cases/${seed_case}/comments/${seed_comment}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-case-comment-delete-again
+    endpoint: kibana
+    needs_seed: true
+    why: >
+      The same comment a second time is a 404 that names it.
+    request:
+      method: DELETE
+      path: /api/cases/${seed_case}/comments/${seed_comment}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  # ── URI search (2.3.1) ───────────────────────────────────────────────────
+  #
+  # The form a client reaches for from a shell — `_search?q=…&size=…` —
+  # which mockdr read none of: the whole index came back, unfiltered,
+  # unsorted and unlimited, with a 200.
+  #
+  # Each sorts by `sev` rather than `_doc`: `_doc` is index order, which is
+  # explicitly unspecified — a fresh cluster and a seeded mock hold the same
+  # six documents in different ones, and comparing that compares nothing.
+
+  - id: es-uri-search-size
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      `size` in the query string cuts the page.
+    request:
+      method: GET
+      path: /${seed_index}/_search
+      query: {size: '2', sort: 'sev:asc'}
+      auth: basic
+
+  - id: es-uri-search-from
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      And `from` skips into it.
+    request:
+      method: GET
+      path: /${seed_index}/_search
+      query: {from: '2', size: '2', sort: 'sev:asc'}
+      auth: basic
+
+  - id: es-uri-search-q
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      `q` is a query string over the whole document.
+    request:
+      method: GET
+      path: /${seed_index}/_search
+      query: {q: 'sev:99', sort: 'sev:asc'}
+      auth: basic
+
+  - id: es-uri-search-source-includes
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      `_source_includes` projects each hit.
+    request:
+      method: GET
+      path: /${seed_index}/_search
+      query: {_source_includes: sev, sort: 'sev:asc', size: '2'}
+      auth: basic
+
+  - id: es-uri-search-no-total
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      `track_total_hits=false` leaves the total out of the answer entirely,
+      rather than reporting zero.
+    request:
+      method: GET
+      path: /${seed_index}/_search
+      query: {track_total_hits: 'false', size: '1', sort: 'sev:asc'}
+      auth: basic
+
+  - id: es-uri-search-beats-the-body
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      When both name `size`, the query string wins.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      query: {size: '1'}
+      content: '{"size": 3, "query": {"match_all": {}}, "sort": [{"sev": "asc"}]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-uri-count-q
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      `_count?q=…` counts what the query matches, not the whole index.
+    request:
+      method: GET
+      path: /${seed_index}/_count
+      query: {q: 'sev:99'}
+      auth: basic
+
+  - id: es-uri-count-q-no-match
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      And a query nothing matches counts nothing.
+    request:
+      method: GET
+      path: /${seed_index}/_count
+      query: {q: 'sev:12345'}
+      auth: basic
+
+  - id: es-uri-delete-by-query-no-match
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      The one that mattered most: `q` narrows what a delete-by-query
+      deletes. mockdr ignored it and emptied the index — a targeted deletion
+      became a wipe, with a 200 that said so in numbers nobody reads.
+    request:
+      method: POST
+      path: /${seed_index}/_delete_by_query
+      query: {q: 'sev:12345', refresh: 'true'}
+      auth: basic
+
+  - id: es-cat-v-as-a-bare-flag
+    endpoint: search
+    why: >
+      `_cat/indices?v` — no value — is the canonical way to ask for a header
+      row. mockdr declared `v` as a boolean, so FastAPI refused the empty
+      value with a 400 on the commonest `_cat` request there is.
+    request:
+      method: GET
+      path: /_cat/health
+      query: {v: ''}
+      auth: basic
+
+  - id: es-cat-columns-as-json
+    endpoint: search
+    why: >
+      `h` picks the columns of the json form as much as of the table.
+      mockdr applied it to the table only, so a client asking for two
+      columns as json was handed all twelve.
+    request:
+      method: GET
+      path: /_cat/health
+      query: {format: json, h: 'node.total,node.data,shards'}
+      auth: basic
+
+  - id: es-cat-sort-unknown-column
+    endpoint: search
+    why: >
+      A column no row carries is a 400, not a silently unsorted answer.
+    request:
+      method: GET
+      path: /_cat/indices
+      query: {format: json, s: zzzNoSuchColumn}
+      auth: basic
+
+  - id: es-head-where-it-is-not-served
+    endpoint: search
+    why: >
+      Elasticsearch serves HEAD on its *existence* endpoints alone — the
+      root, an index, a document, an alias — and 405 anywhere else. mockdr
+      answered HEAD wherever it answered GET, so a client asking "does this
+      exist" got a 200 on a path where the cluster does not answer the
+      question at all.
+    request:
+      method: HEAD
+      path: /_cluster/health
+      auth: basic
+
+  - id: es-head-on-the-root
+    endpoint: search
+    why: >
+      And where it *is* served, it still is.
+    request:
+      method: HEAD
+      path: /
+      auth: basic
+
+  - id: es-head-a-missing-index
+    endpoint: search
+    why: >
+      The existence question itself: 404 for an index that is not there.
+    request:
+      method: HEAD
+      path: /zzz-no-such-index
+      auth: basic
+
+  # ── The HTTP level itself (2.3.1) ────────────────────────────────────────
+  #
+  # Kibana and Elasticsearch ship together and differ here in three ways, so
+  # a client that moves between them cannot assume one of anything.
+
+  - id: kbn-wrong-method-is-not-a-405
+    endpoint: kibana
+    compare: values
+    why: >
+      Kibana registers a route per method, so a verb it does not take is
+      simply no route: 404, with the body it sends for any path it cannot
+      reach, and no Allow header. mockdr answered 405 with one, and a client
+      correcting itself off that header waited for something Kibana never
+      sends.
+    request:
+      method: DELETE
+      path: /api/cases/_find
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-unknown-path-says-only-that
+    endpoint: kibana
+    compare: values
+    why: >
+      And its 404 for an unknown path says `Not Found` and nothing about the
+      request — mockdr named the method and the path in it.
+    request:
+      method: GET
+      path: /api/zzz-no-such-route
+      auth: basic
+
+  # The charset is not probed on its own: `content-type` is a significant
+  # header, so every Kibana probe here already compares it — and the one
+  # route whose *body* says nothing about the API, `/api/status`, reports
+  # seven hundred shape differences that are all about metrics this mock has
+  # no reason to carry.
+
+  - id: es-underscore-is-not-an-index
+    endpoint: search
+    compare: values
+    why: >
+      An index name may not begin with an underscore — Elasticsearch reserves
+      that for its own endpoints, and says so in the very error this used to
+      produce. Without the rule `/{index}` swallowed every `_`-prefixed path
+      whose verb had no route of its own: `DELETE /_search` was read as
+      "delete the index named `_search`".
+    request:
+      method: DELETE
+      path: /_search
+      auth: basic
+
+  - id: es-allow-lists-what-is-served
+    endpoint: search
+    why: >
+      And the Allow it comes with lists the verbs the uri takes, without a
+      space after the comma and without HEAD where HEAD is not served.
+    request:
+      method: PATCH
+      path: /_cluster/health
+      auth: basic
+
+  # ── Optimistic concurrency (2.3.1) ───────────────────────────────────────
+  #
+  # Two clients read the same document and both write it. Without the
+  # precondition both succeed and one write is lost, silently, with a 200
+  # each — which is why `_seq_no` is handed out at all, and mockdr handed it
+  # out and never checked it.
+
+  - id: es-write-with-a-stale-seq-no
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A write whose `if_seq_no` no longer matches is a 409, naming what was
+      required and what the document actually holds.
+    request:
+      method: PUT
+      path: /${seed_index}/_doc/a
+      query: {if_seq_no: '0', if_primary_term: '1'}
+      content: '{"sev": 1}'
+      headers: {Content-Type: application/json}
+      auth: basic
+    ignore_paths:
+      # The shard's own identifier for the index it lives in.
+      - $.error.index_uuid
+      - $.error.root_cause[*].index_uuid
+
+  - id: es-seq-no-without-a-term
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      And half the pair is a validation failure, not a write.
+    request:
+      method: PUT
+      path: /${seed_index}/_doc/a
+      query: {if_seq_no: '1'}
+      content: '{"sev": 1}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-delete-with-a-stale-seq-no
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A delete carries the same precondition as a write.
+    request:
+      method: DELETE
+      path: /${seed_index}/_doc/b
+      query: {if_seq_no: '99', if_primary_term: '1'}
+      auth: basic
+    ignore_paths:
+      - $.error.index_uuid
+      - $.error.root_cause[*].index_uuid
+
+  - id: es-bulk-does-what-each-action-says
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      Bulk is how everything is written at scale, and every line of it was
+      indexed whatever verb it named: a `create` overwrote the document it
+      is meant to refuse to touch, a `delete` wrote instead of deleting, an
+      `update` of something absent created it — and `errors` said `false`
+      throughout, which is the one field a client checks.
+    request:
+      method: POST
+      path: /_bulk
+      content: |
+        {"create":{"_index":"${seed_index}","_id":"a"}}
+        {"sev":1}
+        {"update":{"_index":"${seed_index}","_id":"zzz-missing"}}
+        {"doc":{"sev":2}}
+        {"delete":{"_index":"${seed_index}","_id":"zzz-gone"}}
+      headers: {Content-Type: application/x-ndjson}
+      auth: basic
+    ignore_paths:
+      # The shard's own identifier for the index, and the run's own timing.
+      - $.items[*].create.error.index_uuid
+      - $.items[*].update.error.index_uuid
+      - $.took
+
+  - id: es-mget-a-missing-index-is-an-error-not-a-miss
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      A document asked for from an index that does not exist is an error on
+      that document, not a document that was looked for and not found. The
+      `ids` form of `_mget` already said so and the `docs` form did not, so
+      a client could not tell a typo in the index name from an absent
+      document.
+    request:
+      method: POST
+      path: /_mget
+      content: '{"docs": [{"_index": "${seed_index}", "_id": "a"},
+                          {"_index": "zzz-no-such-index", "_id": "x"}]}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-sort-on-an-unmapped-field
+    endpoint: search
+    needs_seed: true
+    why: >
+      A cluster sorts on doc values, so a field with no mapping is refused
+      rather than ignored. mockdr answered the first page of an unsorted
+      search for its own collections, which tells a client its sort ran.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {size: 2, sort: [{definitely_not_a_field: "asc"}]}
+      auth: basic
+    ignore_paths:
+      - $.error.failed_shards[*].index
+      - $.error.failed_shards[*].node
+      - $.error.root_cause[*].index_uuid
+      - $.error.failed_shards[*].reason.index_uuid
+
+  - id: es-sort-unmapped-with-a-type-to-assume
+    endpoint: search
+    needs_seed: true
+    why: >
+      `unmapped_type` is the client saying what to assume, and the same sort
+      then runs — the missing values sorting at the extreme of that type.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json:
+        size: 2
+        sort: [{definitely_not_a_field: {order: "asc", unmapped_type: "long"}}]
+      auth: basic
+
+  # ── Routes the coverage map found nothing comparing (2.3.1) ───────────
+  #
+  # `scripts/audit_coverage.py` counts what watches each route rather than
+  # what it found, and reported 49 routes on these mounts resting on
+  # mockdr's own tests alone while the real product runs beside them. These
+  # take no precondition and answer a document, so there is no reason not to
+  # compare them.
+
+  - id: kbn-cases-status
+    endpoint: kibana
+    why: The counts the Cases overview reads.
+    request: {method: GET, path: /api/cases/status, auth: basic}
+
+  - id: kbn-cases-tags
+    endpoint: kibana
+    why: The tag list a case editor offers.
+    request: {method: GET, path: /api/cases/tags, auth: basic}
+
+  - id: kbn-cases-reporters
+    endpoint: kibana
+    why: Who has filed a case, as the filter drop-down reads it.
+    request: {method: GET, path: /api/cases/reporters, auth: basic}
+
+  - id: kbn-detection-engine-tags
+    endpoint: kibana
+    why: Every tag any rule carries.
+    request: {method: GET, path: /api/detection_engine/tags, auth: basic}
+
+  - id: kbn-detection-engine-index
+    endpoint: kibana
+    why: >
+      Whether the signals index exists, which the Security Solution asks
+      before it will show anything at all.
+    request: {method: GET, path: /api/detection_engine/index, auth: basic}
+
+  - id: kbn-prepackaged-status
+    endpoint: kibana
+    why: >
+      How many prebuilt rules are installed and how many wait — the panel
+      every fresh install shows first.
+    request:
+      method: GET
+      path: /api/detection_engine/rules/prepackaged/_status
+      auth: basic
+
+  - id: kbn-signals-tags
+    endpoint: kibana
+    why: The tags an analyst can put on a signal.
+    request: {method: GET, path: /api/detection_engine/signals/tags, auth: basic}
+
+  - id: es-resolve-index
+    endpoint: search
+    why: >
+      What a name resolves to — index, alias or data stream — which every
+      Kibana data view asks before it queries.
+    request: {method: GET, path: /_resolve/index/logs-*, auth: basic}
+
+  - id: es-cluster-health-of-one-index
+    endpoint: search
+    why: The per-index form of the health a client polls after writing.
+    request:
+      method: GET
+      path: /_cluster/health/${seed_index}
+      auth: basic
+    needs_seed: true
+    ignore_paths:
+      - $.number_of_nodes
+      - $.number_of_data_nodes
+      - $.active_shards
+      - $.active_primary_shards
+      - $.unassigned_shards
+      - $.delayed_unassigned_shards
+      - $.active_shards_percent_as_number
+
+  - id: kbn-detection-engine-privileges
+    endpoint: kibana
+    why: >
+      What the caller may do with rules and signals — the first thing the
+      Security Solution asks, and it hides the whole app if the answer is
+      not shaped as it expects.
+    request: {method: GET, path: /api/detection_engine/privileges, auth: basic}
+    ignore_paths:
+      - $.username
+      - $.has_encryption_key
+      - $.index_name
+
+  - id: kbn-detection-engine-rules-tags
+    endpoint: kibana
+    why: Every tag any rule carries, as the rule filter reads it.
+    request: {method: GET, path: /api/detection_engine/rules/tags, auth: basic}
+
+  - id: kbn-fleet-agents-setup
+    endpoint: kibana
+    why: Whether Fleet is ready, which the endpoint pages ask before loading.
+    request: {method: GET, path: /api/fleet/agents/setup, auth: basic}
+
+  - id: kbn-task-manager-health
+    endpoint: kibana
+    why: >
+      The task manager's own health, which the rule pages read to say
+      whether detections are actually running. Only the envelope is
+      compared: everything under `stats` is this run's own measurements —
+      percentiles that are an `int` when they land on zero and a `float`
+      when they do not — and comparing those compares two clocks.
+    request: {method: GET, path: /api/task_manager/_health, auth: basic}
+    ignore_paths:
+      - $.timestamp
+      - $.stats
+
+  # ── A scroll that exists (2.3.1) ──────────────────────────────────────
+  #
+  # `/_search/scroll` is addressed by a cursor and by nothing else, so the
+  # three routes under it had never been compared. The bootstrap opens one.
+
+  - id: es-scroll-next-page
+    endpoint: search
+    needs_seed: true
+    why: >
+      The second page of a scrolled search, which is how a client reads a
+      result set larger than a window.
+    request:
+      method: POST
+      path: /_search/scroll
+      json: {scroll: "1m", scroll_id: "${seed_scroll}"}
+      auth: basic
+    ignore_paths:
+      - $._scroll_id
+
+  - id: es-scroll-with-a-cursor-nobody-has
+    endpoint: search
+    why: >
+      A scroll id encodes which indices the scroll reads, so one the cluster
+      cannot parse cannot be authorised either: 8.15 refuses it in the
+      security layer, before the search context is looked for, and names the
+      parse failure as the cause. mockdr reported a missing context — the
+      answer for a well-formed id that has expired, which is a different
+      thing to a client deciding whether to retry.
+    request:
+      method: POST
+      path: /_search/scroll
+      json: {scroll: "1m", scroll_id: "not-a-scroll-id"}
+      auth: basic
+    ignore_paths:
+      # The refusal quotes the caller's own roles, and the two installs name
+      # them differently: `superuser` there, `admin` here.
+      - $.error.reason
+      - $.error.root_cause[*].reason
+
+  - id: es-scroll-cleared
+    endpoint: search
+    needs_seed: true
+    why: >
+      Clearing a scroll, which a well-behaved client does rather than
+      waiting for the timeout.
+    request:
+      method: DELETE
+      path: /_search/scroll
+      json: {scroll_id: ["${seed_scroll}"]}
+      auth: basic
+
+  # ── The response actions (2.3.1) ──────────────────────────────────────
+  #
+  # Measured on Kibana 8.15, with the endpoint pages behind a licence this
+  # install does not have — so a routed action answers 403 rather than
+  # acting, and that is enough to tell a routed path from one that is not
+  # there. `isolate` is served under both spellings; every other action only
+  # under `/api/endpoint/action/…`, and the bare forms are 404.
+  #
+  # `/api/endpoint/unisolate` is the exception this suite does *not*
+  # imitate: it answers a 308 to `/api/endpoint/action/unisolate`, which
+  # 8.15 then answers 404 for. mockdr serves the action instead of a
+  # redirect into nothing, because a mock that cannot release an endpoint is
+  # useless to the playbook that isolated it.
+
+  - id: kbn-endpoint-scan-short-path
+    endpoint: kibana
+    why: The bare spelling of a response action, which 8.15 does not route.
+    request:
+      method: POST
+      path: /api/endpoint/scan
+      json: {endpoint_ids: ["probe"], parameters: {path: "/tmp/probe"}}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-endpoint-kill-process-short-path
+    endpoint: kibana
+    why: The same, for the process action.
+    request:
+      method: POST
+      path: /api/endpoint/kill_process
+      json: {endpoint_ids: ["probe"], parameters: {pid: 42}}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-endpoint-scan-without-a-path
+    endpoint: kibana
+    why: >
+      The one member a scan is about. Kibana's schema refuses the body
+      before it looks at the endpoint; mockdr answered 200 and reported a
+      scan it had started on nothing.
+    request:
+      method: POST
+      path: /api/endpoint/action/scan
+      json: {endpoint_ids: ["probe"], comment: "conformance-probe"}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-endpoint-kill-process-without-parameters
+    endpoint: kibana
+    why: >
+      A process action with no `parameters` block at all, which names
+      neither a pid nor an entity id.
+    request:
+      method: POST
+      path: /api/endpoint/action/kill_process
+      json: {endpoint_ids: ["probe"], comment: "conformance-probe"}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  # ── Query members these routes are about (2.3.1) ──────────────────────
+
+  - id: kbn-exception-list-summary-without-a-list
+    endpoint: kibana
+    why: >
+      A summary of nothing is not an empty summary. Both name the member
+      they wanted.
+    request: {method: GET, path: /api/exception_lists/summary, auth: basic}
+
+  - id: kbn-policy-response-without-an-agent
+    endpoint: kibana
+    why: >
+      The endpoint is named by `agentId`, and the schema refuses a request
+      without one before anything is looked up. mockdr answered
+      `Endpoint  not found`, which says an endpoint with no name does not
+      exist rather than that the caller did not name one.
+    request: {method: GET, path: /api/endpoint/policy_response, auth: basic}
+
+  - id: kbn-action-log-without-a-window
+    endpoint: kibana
+    why: >
+      The window is not optional: 8.15 names `start_date`, and then
+      `end_date`. mockdr answered an empty log, so a client that had
+      forgotten the window was told the endpoint had done nothing.
+    request:
+      method: GET
+      path: /api/endpoint/action_log/probe-agent
+      auth: basic
+
+  - id: kbn-action-log-with-only-a-start
+    endpoint: kibana
+    why: The second half of the window, named once the first is there.
+    request:
+      method: GET
+      path: /api/endpoint/action_log/probe-agent
+      query: {start_date: "2020-01-01T00:00:00.000Z"}
+      auth: basic
+
+  - id: es-cache-clear
+    endpoint: search
+    needs_seed: true
+    why: What a cluster answers when a client clears an index's caches.
+    request:
+      method: POST
+      path: /${seed_index}/_cache/clear
+      auth: basic
+    ignore_paths:
+      - $._shards.total
+
+  # ── An unknown query member is refused, in three dialects (2.3.1) ──────
+  #
+  # 8.15 does not ignore a query member its route does not declare: it
+  # refuses the request, and its three validators word that refusal three
+  # ways. mockdr answered 200 and ignored the member, so a client that
+  # misspelled a filter saw an unfiltered result reported as a filtered one.
+
+  - id: kbn-status-refuses-an-unknown-member
+    endpoint: kibana
+    why: config-schema names the first unknown member, in the order sent.
+    request: {method: GET, path: /api/status, query: {zzz: "1", qqq: "2"}, auth: basic}
+
+  - id: kbn-features-refuses-an-unknown-member
+    endpoint: kibana
+    request: {method: GET, path: /api/features, query: {zzz: "1"}, auth: basic}
+
+  - id: kbn-spaces-refuses-an-unknown-member
+    endpoint: kibana
+    request: {method: GET, path: /api/spaces/space, query: {zzz: "1"}, auth: basic}
+
+  - id: kbn-connector-types-refuses-an-unknown-member
+    endpoint: kibana
+    request:
+      method: GET
+      path: /api/actions/connector_types
+      query: {zzz: "1"}
+      auth: basic
+
+  - id: kbn-alerting-find-refuses-an-unknown-member
+    endpoint: kibana
+    request:
+      method: GET
+      path: /api/alerting/rules/_find
+      query: {per_page: "1", zzz: "1"}
+      auth: basic
+
+  - id: kbn-fleet-agents-refuses-an-unknown-member
+    endpoint: kibana
+    request: {method: GET, path: /api/fleet/agents, query: {zzz: "1"}, auth: basic}
+
+  - id: kbn-fleet-policies-refuses-an-unknown-member
+    endpoint: kibana
+    request:
+      method: GET
+      path: /api/fleet/agent_policies
+      query: {zzz: "1"}
+      auth: basic
+
+  - id: kbn-endpoint-action-refuses-an-unknown-member
+    endpoint: kibana
+    why: >
+      And `agent_id` is one of them: 8.15 spells this filter `agentIds`,
+      and mockdr took the snake_case spelling, so a client's filter worked
+      against the mock and 400s in production.
+    request:
+      method: GET
+      path: /api/endpoint/action
+      query: {agent_id: "x"}
+      auth: basic
+
+  - id: kbn-note-refuses-an-unknown-member
+    endpoint: kibana
+    request: {method: GET, path: /api/note, query: {zzz: "1"}, auth: basic}
+
+  - id: kbn-timeline-refuses-an-unknown-member
+    endpoint: kibana
+    why: >
+      The runtime-type dialect: the query echoed back as JSON, then the
+      excess named separately.
+    request:
+      method: GET
+      path: /api/timeline
+      query: {id: "abc", zzz: "1", qqq: "2"}
+      auth: basic
+
+  - id: kbn-cases-tags-refuses-an-unknown-member
+    endpoint: kibana
+    why: The io-ts dialect names every unknown member, comma-joined.
+    request:
+      method: GET
+      path: /api/cases/tags
+      query: {zzz: "1", qqq: "2"}
+      auth: basic
+
+  - id: kbn-cases-status-refuses-an-unknown-member
+    endpoint: kibana
+    request: {method: GET, path: /api/cases/status, query: {zzz: "1"}, auth: basic}
+
+  - id: kbn-cases-reporters-refuses-an-unknown-member
+    endpoint: kibana
+    request: {method: GET, path: /api/cases/reporters, query: {zzz: "1"}, auth: basic}
+
+  - id: kbn-cases-configure-refuses-an-unknown-member
+    endpoint: kibana
+    request: {method: GET, path: /api/cases/configure, query: {zzz: "1"}, auth: basic}
+
+  # ── A parameter the cluster does not know is a refusal (2.3.1) ─────────
+  #
+  # Elasticsearch refuses an unrecognised query parameter before running the
+  # request, naming it and the path. mockdr answered 200 and ignored it, so
+  # a client that wrote `siz` for `size` got a full result set back where a
+  # real cluster refuses outright — an answer that looks right and is not.
+
+  - id: es-search-refuses-an-unknown-parameter
+    endpoint: search
+    needs_seed: true
+    why: The plural form, alphabetical rather than in the order sent.
+    request:
+      method: GET
+      path: /${seed_index}/_search
+      query: {zzz: "1", aaa: "2"}
+      auth: basic
+
+  - id: es-search-all-refuses-an-unknown-parameter
+    endpoint: search
+    request: {method: GET, path: /_search, query: {siz: "1"}, auth: basic}
+
+  - id: es-count-refuses-an-unknown-parameter
+    endpoint: search
+    needs_seed: true
+    request:
+      method: GET
+      path: /${seed_index}/_count
+      query: {zzz: "1"}
+      auth: basic
+
+  - id: es-cluster-health-refuses-an-unknown-parameter
+    endpoint: search
+    request: {method: GET, path: /_cluster/health, query: {zzz: "1"}, auth: basic}
+
+  - id: es-cat-indices-refuses-an-unknown-parameter
+    endpoint: search
+    why: >
+      `pattern` among them: it is the path segment of
+      `/_cat/indices/{pattern}`, and sharing one handler made it a query
+      parameter on the bare route, which the cluster does not know.
+    request:
+      method: GET
+      path: /_cat/indices
+      query: {pattern: "conformance*"}
+      auth: basic
+
+  - id: es-cat-health-refuses-an-unknown-parameter
+    endpoint: search
+    request: {method: GET, path: /_cat/health, query: {zzz: "1"}, auth: basic}
+
+  - id: es-authenticate-refuses-an-unknown-parameter
+    endpoint: search
+    request:
+      method: GET
+      path: /_security/_authenticate
+      query: {zzz: "1"}
+      auth: basic
+
+  - id: es-root-refuses-an-unknown-parameter
+    endpoint: search
+    request: {method: GET, path: /, query: {zzz: "1"}, auth: basic}
+
+  - id: es-scroll-refuses-an-unknown-parameter
+    endpoint: search
+    request: {method: GET, path: /_search/scroll, query: {zzz: "1"}, auth: basic}
+
+  # The same refusal on the index routes, one probe each.
+
+  - id: es-index-refuses-an-unknown-parameter
+    endpoint: search
+    needs_seed: true
+    request:
+      method: GET
+      path: /${seed_index}
+      query: {zzz: "1"}
+      auth: basic
+
+  - id: es-mapping-refuses-an-unknown-parameter
+    endpoint: search
+    needs_seed: true
+    request:
+      method: GET
+      path: /${seed_index}/_mapping
+      query: {zzz: "1"}
+      auth: basic
+
+  - id: es-settings-refuses-an-unknown-parameter
+    endpoint: search
+    needs_seed: true
+    request:
+      method: GET
+      path: /${seed_index}/_settings
+      query: {zzz: "1"}
+      auth: basic
+
+  - id: es-stats-refuses-an-unknown-parameter
+    endpoint: search
+    needs_seed: true
+    request:
+      method: GET
+      path: /${seed_index}/_stats
+      query: {zzz: "1"}
+      auth: basic
+
+  - id: es-field-caps-refuses-an-unknown-parameter
+    endpoint: search
+    needs_seed: true
+    request:
+      method: GET
+      path: /${seed_index}/_field_caps
+      query: {fields: "host", zzz: "1"}
+      auth: basic
+
+  - id: es-doc-refuses-an-unknown-parameter
+    endpoint: search
+    needs_seed: true
+    request:
+      method: GET
+      path: /${seed_index}/_doc/a
+      query: {zzz: "1"}
+      auth: basic
+
+  - id: es-doc-source-refuses-an-unknown-parameter
+    endpoint: search
+    needs_seed: true
+    request:
+      method: GET
+      path: /${seed_index}/_source/a
+      query: {zzz: "1"}
+      auth: basic
+
+  - id: es-index-alias-refuses-an-unknown-parameter
+    endpoint: search
+    needs_seed: true
+    request:
+      method: GET
+      path: /${seed_index}/_alias
+      query: {zzz: "1"}
+      auth: basic
+
+  - id: es-resolve-refuses-an-unknown-parameter
+    endpoint: search
+    needs_seed: true
+    request:
+      method: GET
+      path: /_resolve/index/${seed_index}
+      query: {zzz: "1"}
+      auth: basic
+
+  - id: es-index-health-refuses-an-unknown-parameter
+    endpoint: search
+    needs_seed: true
+    request:
+      method: GET
+      path: /_cluster/health/${seed_index}
+      query: {zzz: "1"}
+      auth: basic
+
+  - id: es-mget-with-no-body
+    endpoint: search
+    needs_seed: true
+    why: >
+      An mget that names nothing answered `{"docs": []}` — an empty result
+      reported as a successful lookup. 8.15 tells the two empties apart: no
+      body at all is a parse_exception, a body naming no documents is a
+      validation one.
+    request:
+      method: GET
+      path: /${seed_index}/_mget
+      auth: basic
+
+  - id: es-mget-with-no-documents
+    endpoint: search
+    needs_seed: true
+    request:
+      method: POST
+      path: /${seed_index}/_mget
+      json: {docs: []}
+      auth: basic
+
+  - id: es-mget-all-with-no-body
+    endpoint: search
+    request: {method: GET, path: /_mget, auth: basic}
+
+  # ── The response actions, and the order their schema checks (2.3.1) ────
+  #
+  # 8.15 routes nine response actions; mockdr served four, so a playbook
+  # that ran `get_file` or `execute` met a 404 from a product that has the
+  # route. Its schema also asks in a definite order — the members it
+  # declares, in declaration order, with each action's own `parameters`
+  # block checked where that block is declared, and the members it does not
+  # declare last of all.
+
+  - id: kbn-action-suspend-process-exists
+    endpoint: kibana
+    why: One of the four mockdr answered 404 for.
+    request:
+      method: POST
+      path: /api/endpoint/action/suspend_process
+      json: {endpoint_ids: ["probe-agent"]}
+      auth: basic
+
+  - id: kbn-action-running-procs-exists
+    endpoint: kibana
+    why: The one action that takes no `parameters` block at all.
+    request:
+      method: POST
+      path: /api/endpoint/action/running_procs
+      json: {endpoint_ids: []}
+      auth: basic
+
+  - id: kbn-action-get-file-exists
+    endpoint: kibana
+    request:
+      method: POST
+      path: /api/endpoint/action/get_file
+      json: {endpoint_ids: ["probe-agent"]}
+      auth: basic
+
+  - id: kbn-action-execute-exists
+    endpoint: kibana
+    request:
+      method: POST
+      path: /api/endpoint/action/execute
+      json: {endpoint_ids: ["probe-agent"]}
+      auth: basic
+
+  - id: kbn-action-parameters-before-agent-type
+    endpoint: kibana
+    why: >
+      `parameters` is checked where it is declared, so a body with a bad
+      `agent_type` and no `parameters` is refused for the `parameters`.
+    request:
+      method: POST
+      path: /api/endpoint/action/scan
+      json: {endpoint_ids: ["probe-agent"], agent_type: "nope"}
+      auth: basic
+
+  - id: kbn-action-parameters-before-an-unknown-key
+    endpoint: kibana
+    why: And before the members the schema has no definition for.
+    request:
+      method: POST
+      path: /api/endpoint/action/kill_process
+      json: {endpoint_ids: ["probe-agent"], zzzqqq: 1}
+      auth: basic
+
+  - id: kbn-action-process-union-lists-both-arms
+    endpoint: kibana
+    why: >
+      A `parameters` block naming neither `pid` nor `entity_id` fails both
+      arms, and Kibana reports the first failure of each.
+    request:
+      method: POST
+      path: /api/endpoint/action/suspend_process
+      json: {endpoint_ids: ["probe-agent"], parameters: {}}
+      auth: basic
+
+  - id: kbn-action-isolate-declares-no-parameters
+    endpoint: kibana
+    why: >
+      `isolate` takes a `parameters` block and declares nothing inside it,
+      so any member of one is a member the schema has no definition for.
+    request:
+      method: POST
+      path: /api/endpoint/action/isolate
+      json: {endpoint_ids: ["probe-agent"], parameters: {path: "/tmp"}}
+      auth: basic
+
+  - id: kbn-action-execute-declares-a-timeout
+    endpoint: kibana
+    why: Its block declares `command` and a numeric `timeout`, and no more.
+    request:
+      method: POST
+      path: /api/endpoint/action/execute
+      json: {endpoint_ids: ["probe-agent"], parameters: {command: "ls", timeout: "soon"}}
+      auth: basic
+
+  # The same refusal on the routes that write. It precedes the action — a
+  # `DELETE` carrying an unrecognised parameter leaves the document where it
+  # was, measured — which is what mockdr did not do: a client with a typo
+  # could delete data here that a real cluster refuses to touch.
+
+  - id: es-delete-by-query-refuses-an-unknown-parameter
+    endpoint: search
+    needs_seed: true
+    why: The sharpest of them — it emptied nothing, and mockdr emptied.
+    request:
+      method: POST
+      path: /${seed_index}/_delete_by_query
+      query: {zzzqqq: "1"}
+      auth: basic
+
+  - id: es-delete-index-refuses-an-unknown-parameter
+    endpoint: search
+    needs_seed: true
+    request:
+      method: DELETE
+      path: /${seed_index}
+      query: {zzzqqq: "1"}
+      auth: basic
+
+  - id: es-delete-doc-refuses-an-unknown-parameter
+    endpoint: search
+    needs_seed: true
+    request:
+      method: DELETE
+      path: /${seed_index}/_doc/a
+      query: {zzzqqq: "1"}
+      auth: basic
+
+  - id: es-post-search-refuses-an-unknown-parameter
+    endpoint: search
+    needs_seed: true
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      query: {zzzqqq: "1"}
+      auth: basic
+
+  - id: es-update-by-query-refuses-an-unknown-parameter
+    endpoint: search
+    needs_seed: true
+    request:
+      method: POST
+      path: /${seed_index}/_update_by_query
+      query: {zzzqqq: "1"}
+      auth: basic
+
+  - id: es-refresh-refuses-an-unknown-parameter
+    endpoint: search
+    needs_seed: true
+    request:
+      method: POST
+      path: /${seed_index}/_refresh
+      query: {zzzqqq: "1"}
+      auth: basic
+
+  - id: es-put-index-refuses-an-unknown-parameter
+    endpoint: search
+    why: >
+      And the index is not created: the refusal precedes the action on every
+      one of these.
+    request:
+      method: PUT
+      path: /mockdr-probe-never-created
+      query: {zzzqqq: "1"}
+      auth: basic
+
+  - id: es-forcemerge-refuses-an-unknown-parameter
+    endpoint: search
+    needs_seed: true
+    request:
+      method: POST
+      path: /${seed_index}/_forcemerge
+      query: {zzzqqq: "1"}
+      auth: basic
+
+  # ── An alias on one index, and the HEAD that asks about it (2.3.1) ─────
+
+  - id: es-index-alias-by-name
+    endpoint: search
+    needs_seed: true
+    why: >
+      `GET /{index}/_alias/{alias}` is how a client asks whether an index
+      carries one. mockdr had the route under two other spellings and not
+      this one, so the question came back 405 from a mount that answers it.
+    request:
+      method: GET
+      path: /${seed_index}/_alias/${seed_alias}
+      auth: basic
+
+  - id: es-index-alias-that-is-not-there
+    endpoint: search
+    needs_seed: true
+    why: >
+      404 `alias [x] missing`, in the bare `{error, status}` envelope the
+      cluster keeps for it rather than the nested one.
+    request:
+      method: GET
+      path: /${seed_index}/_alias/no-such-alias
+      auth: basic
+
+  - id: es-head-a-document-source
+    endpoint: search
+    needs_seed: true
+    why: >
+      Elasticsearch answers HEAD on its existence endpoints, and `_source` is
+      one of them — mockdr's list of them was missing it, so the question was
+      405 rather than yes or no.
+    request:
+      method: HEAD
+      path: /${seed_index}/_source/a
+      auth: basic
+
+  - id: es-head-a-document-source-that-is-not-there
+    endpoint: search
+    needs_seed: true
+    request:
+      method: HEAD
+      path: /${seed_index}/_source/no-such-doc
+      auth: basic
+
+  - id: es-head-an-index-alias
+    endpoint: search
+    needs_seed: true
+    request:
+      method: HEAD
+      path: /${seed_index}/_alias/${seed_alias}
+      auth: basic
+
+  # ── An empty clause (2.3.1) ───────────────────────────────────────────
+  #
+  # `{"query": {}}` is not "match everything": the cluster refuses it, and
+  # mockdr answered every document in the index — a search that looks like
+  # it worked and returns the opposite of what an empty filter should. Every
+  # clause type with an empty body was worse still: twelve of them reached a
+  # builder that assumed a first key and came back 500.
+
+  - id: es-empty-query-clause
+    endpoint: search
+    needs_seed: true
+    why: The position is the closing brace of the empty object.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {query: {}}
+      auth: basic
+
+  - id: es-empty-query-clause-on-count
+    endpoint: search
+    needs_seed: true
+    why: >
+      `_count` refuses it too, but as `Failed to parse` with the position as
+      `line` and `col` of its own rather than inside the message.
+    request:
+      method: POST
+      path: /${seed_index}/_count
+      json: {query: {}}
+      auth: basic
+
+  - id: es-empty-query-clause-is-invalid-not-refused
+    endpoint: search
+    needs_seed: true
+    why: On `_validate/query` the same body is an answer, not a refusal.
+    request:
+      method: POST
+      path: /${seed_index}/_validate/query
+      json: {query: {}}
+      auth: basic
+
+  - id: es-empty-term-clause
+    endpoint: search
+    needs_seed: true
+    why: 500 here, and in eleven other clause types.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {query: {term: {}}}
+      auth: basic
+
+  - id: es-empty-match-clause
+    endpoint: search
+    needs_seed: true
+    why: A different exception type and wording again.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {query: {match: {}}}
+      auth: basic
+
+  - id: es-empty-terms-clause
+    endpoint: search
+    needs_seed: true
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {query: {terms: {}}}
+      auth: basic
+
+  - id: es-empty-exists-clause
+    endpoint: search
+    needs_seed: true
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {query: {exists: {}}}
+      auth: basic
+
+  - id: es-empty-fuzzy-clause
+    endpoint: search
+    needs_seed: true
+    why: It says *cannot* where its neighbours say *is*.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {query: {fuzzy: {}}}
+      auth: basic
+
+  - id: es-empty-boosting-clause
+    endpoint: search
+    needs_seed: true
+    why: With the stray apostrophe Elasticsearch itself leaves on the line.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {query: {boosting: {}}}
+      auth: basic
+
+  - id: es-empty-query-string-clause
+    endpoint: search
+    needs_seed: true
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {query: {query_string: {}}}
+      auth: basic
+
+  - id: es-empty-bool-clause-is-fine
+    endpoint: search
+    needs_seed: true
+    why: >
+      `bool`, `ids` and `match_all` take an empty body and mean it — the
+      other half of the same measurement.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {query: {bool: {}}}
+      auth: basic
+    ignore_paths:
+      - $.took
+
+  - id: es-empty-clause-inside-a-bool
+    endpoint: search
+    needs_seed: true
+    why: >
+      One level down and read as "matches everything", so a `must` a client
+      had built from a filter that matched nothing selected the whole index.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {query: {bool: {must: [{}]}}}
+      auth: basic
+
+  - id: es-empty-clause-inside-a-bool-should
+    endpoint: search
+    needs_seed: true
+    why: The position follows the arm, and so does the name in the message.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {query: {bool: {should: [{}]}}}
+      auth: basic
+
+  # ── An aggregation that names nothing (2.3.1) ─────────────────────────
+  #
+  # Fourteen of the fifteen types this mock serves refuse an empty body and
+  # mockdr ran them anyway: a `terms` with no field grouped every document
+  # into one bucket and reported that as the answer.
+
+  - id: es-empty-terms-aggregation
+    endpoint: search
+    needs_seed: true
+    why: The trailing space after the full stop is Elasticsearch's own.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {size: 0, aggs: {a: {terms: {}}}}
+      auth: basic
+
+  - id: es-empty-max-aggregation
+    endpoint: search
+    needs_seed: true
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {size: 0, aggs: {a: {max: {}}}}
+      auth: basic
+
+  - id: es-empty-filters-aggregation
+    endpoint: search
+    needs_seed: true
+    why: The one with a wording of its own.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {size: 0, aggs: {a: {filters: {}}}}
+      auth: basic
+
+  - id: es-empty-filter-aggregation
+    endpoint: search
+    needs_seed: true
+    why: >
+      Filtering on nothing is the search's own empty clause, wording and
+      position alike.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {size: 0, aggs: {a: {filter: {}}}}
+      auth: basic
+
+  - id: es-aggregation-with-no-definition
+    endpoint: search
+    needs_seed: true
+    why: >
+      Naming none and naming two are two different complaints, and mockdr
+      made one of them.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {size: 0, aggs: {a: {}}}
+      auth: basic
+
+  - id: es-aggregation-with-two-definitions
+    endpoint: search
+    needs_seed: true
+    why: The position points at the second one, not the first.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json:
+        size: 0
+        aggs: {a: {max: {field: sev}, min: {field: sev}}}
+      auth: basic
+
+  - id: es-empty-top-hits-aggregation
+    endpoint: search
+    needs_seed: true
+    why: The one type that takes an empty body and means it.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {size: 0, aggs: {a: {top_hits: {}}}}
+      auth: basic
+    ignore_paths:
+      - $.took
+
+  # ── Setting an alert's status (2.3.1) ─────────────────────────────────
+  #
+  # The route a SOAR uses to close an alert. mockdr answered one
+  # hand-written line — `signal_ids and status are required` — for every
+  # malformed body, where zod names each member of each arm of the union it
+  # accepts: alerts by id, or alerts by query.
+
+  - id: kbn-alert-status-with-nothing
+    endpoint: kibana
+    why: Four failures, not two — one arm's after the other's.
+    request:
+      method: POST
+      path: /api/detection_engine/signals/status
+      json: {}
+      auth: basic
+
+  - id: kbn-alert-status-with-only-ids
+    endpoint: kibana
+    request:
+      method: POST
+      path: /api/detection_engine/signals/status
+      json: {signal_ids: ["probe-alert"]}
+      auth: basic
+
+  - id: kbn-alert-status-with-only-a-status
+    endpoint: kibana
+    request:
+      method: POST
+      path: /api/detection_engine/signals/status
+      json: {status: "open"}
+      auth: basic
+
+  - id: kbn-alert-status-with-an-empty-id-list
+    endpoint: kibana
+    why: >
+      The one case that reports the first arm alone — measured rather than
+      derived, because the rule the others follow would have named the
+      second arm too.
+    request:
+      method: POST
+      path: /api/detection_engine/signals/status
+      json: {signal_ids: [], status: "open"}
+      auth: basic
+
+  - id: kbn-alert-status-with-an-unknown-status
+    endpoint: kibana
+    why: The enum, listed in the order the message lists it.
+    request:
+      method: POST
+      path: /api/detection_engine/signals/status
+      json: {signal_ids: ["probe-alert"], status: "nope"}
+      auth: basic
+
+  - id: kbn-alert-status-with-ids-of-the-wrong-type
+    endpoint: kibana
+    request:
+      method: POST
+      path: /api/detection_engine/signals/status
+      json: {signal_ids: "probe-alert", status: "open"}
+      auth: basic
+
+  # ── Numbers outside the range the cluster takes (2.3.1) ───────────────
+
+  - id: es-negative-from
+    endpoint: search
+    needs_seed: true
+    why: >
+      `size` says `, found [-1]` and `from` says ` but was [-1]` — mockdr
+      used one formula for both.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {from: -1}
+      auth: basic
+
+  - id: es-negative-terminate-after
+    endpoint: search
+    needs_seed: true
+    why: Zero means no limit; below it mockdr answered nothing at all.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {terminate_after: -1}
+      auth: basic
+
+  - id: es-terms-size-of-zero
+    endpoint: search
+    needs_seed: true
+    why: >
+      It produced every bucket. The position points at the *value*, and the
+      cause spells the member in camel case where the reason spells it in
+      snake case.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {size: 0, aggs: {a: {terms: {field: host, size: 0}}}}
+      auth: basic
+
+  - id: es-terms-negative-shard-size
+    endpoint: search
+    needs_seed: true
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {size: 0, aggs: {a: {terms: {field: host, shard_size: -1}}}}
+      auth: basic
+
+  - id: es-terms-negative-min-doc-count
+    endpoint: search
+    needs_seed: true
+    why: This one is *greater than or equal to* zero, not greater than.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {size: 0, aggs: {a: {terms: {field: host, min_doc_count: -1}}}}
+      auth: basic
+
+  - id: es-terms-negative-shard-min-doc-count
+    endpoint: search
+    needs_seed: true
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {size: 0, aggs: {a: {terms: {field: host, shard_min_doc_count: -1}}}}
+      auth: basic
+
+  # ── A member of the wrong type (2.3.1) ────────────────────────────────
+  #
+  # The cluster reports a scalar where it wanted an object as though the key
+  # itself were unknown — the parser looked for an object under that name
+  # and found something else. mockdr took a `query` of `[]` as "match
+  # everything" and a `sort` of a number as a crash.
+
+  - id: es-query-that-is-an-array
+    endpoint: search
+    needs_seed: true
+    why: Read as "match everything", which is every document in the index.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {query: []}
+      auth: basic
+
+  - id: es-query-that-is-a-string
+    endpoint: search
+    needs_seed: true
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {query: "everything"}
+      auth: basic
+
+  - id: es-query-that-is-a-boolean
+    endpoint: search
+    needs_seed: true
+    why: >
+      `true` and `false` are both VALUE_BOOLEAN — mockdr split them the way
+      Jackson does, and no context on 8.15 does.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {query: true}
+      auth: basic
+
+  - id: es-aggs-that-is-a-string
+    endpoint: search
+    needs_seed: true
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {aggs: "count them"}
+      auth: basic
+
+  - id: es-source-that-is-a-number
+    endpoint: search
+    needs_seed: true
+    why: This member names the four shapes it takes.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {_source: 1}
+      auth: basic
+
+  - id: es-stored-fields-that-is-a-boolean
+    endpoint: search
+    needs_seed: true
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {stored_fields: true}
+      auth: basic
+
+  - id: es-track-total-hits-that-is-a-word
+    endpoint: search
+    needs_seed: true
+    why: Read as a number, and the failure is Java's.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {track_total_hits: "yes"}
+      auth: basic
+
+  - id: es-explain-that-is-a-word
+    endpoint: search
+    needs_seed: true
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {explain: "please"}
+      auth: basic
+
+  - id: es-sort-on-one-bare-field
+    endpoint: search
+    needs_seed: true
+    why: >
+      Sorting on one field without an array around it. mockdr iterated the
+      string and sorted on its letters, failing on a mapping for `[h]`.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {sort: "host", size: 0}
+      auth: basic
+
+  - id: es-sort-that-is-a-number
+    endpoint: search
+    needs_seed: true
+    why: A bare scalar names a field, and fails on the mapping for it.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {sort: 1}
+      auth: basic
+
+  - id: es-sort-array-holding-a-number
+    endpoint: search
+    needs_seed: true
+    why: >
+      Inside the array it is a format complaint instead, and a flat one —
+      the coordinating node catches it before any shard sees it.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      json: {sort: [1]}
+      auth: basic
+
+  - id: kbn-rules-find-past-the-result-window
+    endpoint: kibana
+    why: >
+      A page past `index.max_result_window` is refused with the cluster's
+      own failure relayed, indented under a `Caused by:` and a `Root
+      causes:` of Kibana's making. mockdr answered the page, so a client
+      asking for more than the window got one here and a refusal in
+      production.
+    request:
+      method: GET
+      path: /api/detection_engine/rules/_find
+      query: {per_page: "10001"}
+      auth: basic
+
+  - id: kbn-rules-find-at-the-result-window
+    endpoint: kibana
+    why: The boundary itself, which is fine.
+    request:
+      method: GET
+      path: /api/detection_engine/rules/_find
+      query: {per_page: "10000", page: "1"}
+      auth: basic
+    ignore_paths:
+      - $.data
+      - $.total
+      - $.perPage
+
+  - id: kbn-rules-find-page-past-the-window
+    endpoint: kibana
+    why: It is `from + size`, not `size` alone — the page number counts.
+    request:
+      method: GET
+      path: /api/detection_engine/rules/_find
+      query: {page: "11", per_page: "1000"}
+      auth: basic
+
+  # ── Three routes that answered a dialect no client parses (2.3.1) ─────
+
+  - id: kbn-bulk-create-with-an-object
+    endpoint: kibana
+    why: >
+      mockdr let FastAPI answer pydantic's `Input should be a valid list`,
+      which is not a line any Kibana client reads.
+    request:
+      method: POST
+      path: /api/detection_engine/rules/_bulk_create
+      json: {}
+      auth: basic
+
+  - id: kbn-bulk-create-with-a-string
+    endpoint: kibana
+    why: zod names what it got.
+    request:
+      method: POST
+      path: /api/detection_engine/rules/_bulk_create
+      content: '"a rule"'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: kbn-preview-with-nothing
+    endpoint: kibana
+    why: >
+      Five failures shown and the rest counted, as the bulk-action route
+      does. mockdr asked for a `name` alone, in another family's wording.
+    request:
+      method: POST
+      path: /api/detection_engine/rules/preview
+      json: {}
+      auth: basic
+
+  - id: kbn-preview-with-an-array
+    endpoint: kibana
+    why: Three arms of the union, each saying the same thing about it.
+    request:
+      method: POST
+      path: /api/detection_engine/rules/preview
+      json: []
+      auth: basic
+
+  - id: kbn-preview-without-its-window
+    endpoint: kibana
+    why: A preview needs to know how far back to run.
+    request:
+      method: POST
+      path: /api/detection_engine/rules/preview
+      json:
+        name: probe
+        description: probe
+        risk_score: 1
+        severity: low
+        type: query
+        query: "*"
+      auth: basic
+
+  - id: kbn-assignees-with-nothing
+    endpoint: kibana
+    why: >
+      The block first, its two members inside it, then the ids. mockdr
+      answered one hand-written `ids is required` for every one of them.
+    request:
+      method: POST
+      path: /api/detection_engine/signals/assignees
+      json: {}
+      auth: basic
+
+  - id: kbn-assignees-with-an-empty-block
+    endpoint: kibana
+    why: >
+      And the members are `add` and `remove` — mockdr read
+      `assignees_to_add`, so an assignment written the way 8.15 takes it was
+      read as none at all.
+    request:
+      method: POST
+      path: /api/detection_engine/signals/assignees
+      json: {assignees: {}}
+      auth: basic
+
+  - id: kbn-assignees-without-a-block
+    endpoint: kibana
+    request:
+      method: POST
+      path: /api/detection_engine/signals/assignees
+      json: {ids: ["probe-alert"]}
+      auth: basic
+
+  - id: kbn-assignees-of-the-wrong-shape
+    endpoint: kibana
+    why: >
+      An assignee is a user id as a plain string. mockdr read them as the
+      `{"uid": …}` objects it stores, so an assignment written the way 8.15
+      takes it raised out of the handler.
+    request:
+      method: POST
+      path: /api/detection_engine/signals/assignees
+      json: {ids: ["probe-alert"], assignees: {add: [{uid: analyst}], remove: []}}
+      auth: basic
+
+  - id: kbn-assignees-that-are-not-a-list
+    endpoint: kibana
+    request:
+      method: POST
+      path: /api/detection_engine/signals/assignees
+      json: {ids: ["probe-alert"], assignees: {add: "analyst", remove: []}}
+      auth: basic

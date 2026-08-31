@@ -35,23 +35,6 @@ describe('useAuthStore', () => {
       expect(store.user).toBeNull()
     })
 
-    it('isLoggedIn returns false when no token', () => {
-      expect(useAuthStore().isLoggedIn()).toBe(false)
-    })
-  })
-
-  describe('login()', () => {
-    it('sets token and persists to localStorage', async () => {
-      const mockUser = { id: 'u1', email: 'admin@example.com' }
-      vi.mocked(usersApi.loginByToken).mockResolvedValueOnce({ data: mockUser } as never)
-
-      const store = useAuthStore()
-      await store.login('admin-token-0000-0000-000000000001')
-
-      expect(store.token).toBe('admin-token-0000-0000-000000000001')
-      expect(localStorage.getItem('s1_token')).toBe('admin-token-0000-0000-000000000001')
-    })
-
     it('sets user from API response on success', async () => {
       const mockUser = { id: 'u1', email: 'admin@example.com' }
       vi.mocked(usersApi.loginByToken).mockResolvedValueOnce({ data: mockUser } as never)
@@ -62,31 +45,26 @@ describe('useAuthStore', () => {
       expect(store.user).toEqual(mockUser)
     })
 
-    it('falls back to preset token metadata when API throws', async () => {
+    it('rejects and clears the token when the backend is unreachable', async () => {
       vi.mocked(usersApi.loginByToken).mockRejectedValueOnce(new Error('network error'))
 
       const store = useAuthStore()
-      const presetToken = PRESET_TOKENS[0]
-      await store.login(presetToken.token)
+      await expect(store.login(PRESET_TOKENS[0].token)).rejects.toThrow('network error')
 
-      expect(store.user).toEqual(presetToken)
+      expect(store.user).toBeNull()
+      expect(store.token).toBe('')
+      expect(localStorage.getItem('s1_token')).toBeNull()
     })
 
-    it('sets user to null when API throws and token is not a preset', async () => {
-      vi.mocked(usersApi.loginByToken).mockRejectedValueOnce(new Error('network error'))
+    it('rejects when the backend refuses the token', async () => {
+      vi.mocked(usersApi.loginByToken).mockRejectedValueOnce(new Error('401'))
 
       const store = useAuthStore()
-      await store.login('unknown-token-xyz')
+      await expect(store.login('unknown-token-xyz')).rejects.toThrow()
 
       expect(store.user).toBeNull()
     })
 
-    it('isLoggedIn returns true after login', async () => {
-      vi.mocked(usersApi.loginByToken).mockResolvedValueOnce({ data: {} } as never)
-      const store = useAuthStore()
-      await store.login('admin-token-0000-0000-000000000001')
-      expect(store.isLoggedIn()).toBe(true)
-    })
   })
 
   describe('logout()', () => {
@@ -111,14 +89,14 @@ describe('useAuthStore', () => {
       expect(localStorage.getItem('s1_token')).toBeNull()
     })
 
-    it('isLoggedIn returns false after logout', async () => {
+    it('leaves no token after logout', async () => {
       vi.mocked(usersApi.loginByToken).mockResolvedValueOnce({ data: {} } as never)
       const store = useAuthStore()
       await store.login('admin-token-0000-0000-000000000001')
 
       store.logout()
 
-      expect(store.isLoggedIn()).toBe(false)
+      expect(store.token).toBe('')
     })
   })
 

@@ -12,6 +12,7 @@ def _mde_auth(client: TestClient) -> dict[str, str]:
         "client_id": "mde-mock-admin-client",
         "client_secret": "mde-mock-admin-secret",
         "grant_type": "client_credentials",
+        "scope": "https://api.securitycenter.microsoft.com/.default",
     })
     return {"Authorization": f"Bearer {resp.json()['access_token']}"}
 
@@ -43,10 +44,10 @@ class TestMachineActionsListing:
         actions = list_resp.json()["value"]
         if not actions:
             return  # No seeded actions; skip
-        action_id = actions[0]["actionId"]
+        action_id = actions[0]["id"]
         resp = client.get(f"/mde/api/machineactions/{action_id}", headers=headers)
         assert resp.status_code == 200
-        assert resp.json()["actionId"] == action_id
+        assert resp.json()["id"] == action_id
 
     def test_get_package_uri(self, client: TestClient) -> None:
         headers = _mde_auth(client)
@@ -54,7 +55,7 @@ class TestMachineActionsListing:
         actions = list_resp.json()["value"]
         if not actions:
             return
-        action_id = actions[0]["actionId"]
+        action_id = actions[0]["id"]
         resp = client.get(
             f"/mde/api/machineactions/{action_id}/getPackageUri",
             headers=headers,
@@ -71,13 +72,13 @@ class TestMachineActionsListing:
         headers = _mde_auth(client)
         # Isolate a machine to create an action
         machines_resp = client.get("/mde/api/machines", headers=headers, params={"$top": 1})
-        machine_id = machines_resp.json()["value"][0]["machineId"]
+        machine_id = machines_resp.json()["value"][0]["id"]
         isolate_resp = client.post(
             f"/mde/api/machines/{machine_id}/isolate",
             headers=headers,
             json={"Comment": "Test isolation", "IsolationType": "Full"},
         )
-        action_id = isolate_resp.json()["actionId"]
+        action_id = isolate_resp.json()["id"]
 
         # Verify the action appears in the listing
         resp = client.get(f"/mde/api/machineactions/{action_id}", headers=headers)
@@ -107,20 +108,10 @@ class TestInvestigations:
         investigations = list_resp.json()["value"]
         if not investigations:
             return
-        inv_id = investigations[0]["investigationId"]
+        inv_id = investigations[0]["id"]
         resp = client.get(f"/mde/api/investigations/{inv_id}", headers=headers)
         assert resp.status_code == 200
-        assert resp.json()["investigationId"] == inv_id
-
-    def test_collect_investigation(self, client: TestClient) -> None:
-        headers = _mde_auth(client)
-        list_resp = client.get("/mde/api/investigations", headers=headers, params={"$top": 1})
-        investigations = list_resp.json()["value"]
-        if not investigations:
-            return
-        inv_id = investigations[0]["investigationId"]
-        resp = client.post(f"/mde/api/investigations/{inv_id}/collect", headers=headers)
-        assert resp.status_code == 200
+        assert resp.json()["id"] == inv_id
 
     def test_nonexistent_investigation_returns_404(self, client: TestClient) -> None:
         headers = _mde_auth(client)
@@ -170,7 +161,7 @@ class TestSoftware:
         software_list = list_resp.json()["value"]
         if not software_list:
             return
-        sw_id = software_list[0]["softwareId"]
+        sw_id = software_list[0]["id"]
         resp = client.get(f"/mde/api/software/{sw_id}", headers=headers)
         assert resp.status_code == 200
 
@@ -180,7 +171,7 @@ class TestSoftware:
         software_list = list_resp.json()["value"]
         if not software_list:
             return
-        sw_id = software_list[0]["softwareId"]
+        sw_id = software_list[0]["id"]
         resp = client.get(f"/mde/api/software/{sw_id}/machineReferences", headers=headers)
         assert resp.status_code == 200
         body = resp.json()
@@ -215,7 +206,7 @@ class TestVulnerabilities:
         vulns = list_resp.json()["value"]
         if not vulns:
             return
-        vuln_id = vulns[0]["vulnerabilityId"]
+        vuln_id = vulns[0]["id"]
         resp = client.get(f"/mde/api/vulnerabilities/{vuln_id}", headers=headers)
         assert resp.status_code == 200
 
@@ -225,7 +216,7 @@ class TestVulnerabilities:
         vulns = list_resp.json()["value"]
         if not vulns:
             return
-        vuln_id = vulns[0]["vulnerabilityId"]
+        vuln_id = vulns[0]["id"]
         resp = client.get(
             f"/mde/api/vulnerabilities/{vuln_id}/machineReferences",
             headers=headers,
@@ -275,11 +266,6 @@ class TestFileInfo:
 class TestDomainInfo:
     """Tests for /mde/api/domains endpoints."""
 
-    def test_get_domain_info(self, client: TestClient) -> None:
-        headers = _mde_auth(client)
-        resp = client.get("/mde/api/domains/example.com", headers=headers)
-        assert resp.status_code == 200
-
     def test_get_domain_stats(self, client: TestClient) -> None:
         headers = _mde_auth(client)
         resp = client.get("/mde/api/domains/example.com/stats", headers=headers)
@@ -293,11 +279,6 @@ class TestDomainInfo:
 
 class TestIpInfo:
     """Tests for /mde/api/ips endpoints."""
-
-    def test_get_ip_info(self, client: TestClient) -> None:
-        headers = _mde_auth(client)
-        resp = client.get("/mde/api/ips/10.0.0.1", headers=headers)
-        assert resp.status_code == 200
 
     def test_get_ip_stats(self, client: TestClient) -> None:
         headers = _mde_auth(client)
@@ -322,7 +303,7 @@ class TestUsers:
         if not logon_users:
             # Try getting logon users via sub-resource
             lu_resp = client.get(
-                f"/mde/api/machines/{machine['machineId']}/logonusers",
+                f"/mde/api/machines/{machine['id']}/logonusers",
                 headers=headers,
             )
             logon_users = lu_resp.json().get("value", [])

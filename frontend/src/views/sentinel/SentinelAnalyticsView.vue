@@ -80,11 +80,11 @@ onUnmounted(() => clearInterval(timer))
       <table class="w-full">
         <thead class="border-b border-s1-border">
           <tr>
-            <th class="table-header text-left">Name</th>
-            <th class="table-header text-left">Kind</th>
-            <th class="table-header text-left">Severity</th>
-            <th class="table-header text-left">Enabled</th>
-            <th class="table-header text-left">Tactics</th>
+            <th scope="col" class="table-header text-left">Name</th>
+            <th scope="col" class="table-header text-left">Kind</th>
+            <th scope="col" class="table-header text-left">Severity</th>
+            <th scope="col" class="table-header text-left">Enabled</th>
+            <th scope="col" class="table-header text-left">Tactics</th>
           </tr>
         </thead>
         <tbody>
@@ -123,7 +123,7 @@ onUnmounted(() => clearInterval(timer))
               <td class="table-cell">
                 <div class="flex flex-wrap gap-1">
                   <span v-for="tactic in (rule.properties.tactics ?? []).slice(0, 3)" :key="tactic"
-                    class="text-xs px-1.5 py-0.5 rounded bg-s1-hover text-s1-subtle">
+                    class="text-xs px-1.5 py-0.5 rounded-sm bg-s1-hover text-s1-subtle">
                     {{ tactic }}
                   </span>
                   <span v-if="(rule.properties.tactics ?? []).length > 3"
