@@ -236,6 +236,14 @@ jobs:
       - name: Enum values the vendor declares
         run: python scripts/enum_drift.py
 
+      # "No evidence, no route": a route this mock serves that the vendor
+      # does not publish. `param_drift.py` had been listing them since it
+      # was written — nine of them — and nothing in CI ever ran it. The
+      # seven that remain are named in the script with what to use instead,
+      # and an eighth fails here.
+      - name: No route the vendor does not publish
+        run: python scripts/param_drift.py
+
       # `body_audit.py` above asks whether a write route reads its body at
       # all. This asks whether the members it accepts are applied, which is a
       # different question: `PUT /tenant/policy` refused an empty body and an
@@ -252,6 +260,13 @@ jobs:
       # so the capture is re-asked here.
       - name: The frontend's captured fixtures still match the mock
         run: python scripts/frontend_fixture_drift.py
+
+      # The question underneath that one: does the call arrive anywhere at
+      # all? Four of the console's own buttons posted to `/threats/actions/
+      # <name>`, a path family SentinelOne does not have, and every one
+      # 404'd — while 2 144 unit tests passed, because they mock the client.
+      - name: Every route the console calls is one the mock serves
+        run: python scripts/frontend_route_drift.py
 
       # All six mounts it supports: five read specifications vendored under
       # data/vendor-specs, and SentinelOne reads the one fetched above — so

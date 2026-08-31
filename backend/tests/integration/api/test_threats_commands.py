@@ -4,8 +4,6 @@ POST /threats/analyst-verdict
 POST /threats/incident
 POST /threats/mitigate/{action}
 POST /threats/add-to-blacklist
-POST /threats/mark-as-threat
-POST /threats/mark-as-resolved
 POST /threats/{id}/notes
 GET  /threats/{id}/notes
 GET  /threats/{id}/download-from-cloud
@@ -29,7 +27,8 @@ class TestAnalystVerdict:
         resp = client.post(
             f"{BASE}/threats/analyst-verdict",
             headers=auth_headers,
-            json={"filter": {"ids": [tid]}, "data": {"verdict": "true_positive"}},
+            json={"filter": {"ids": [tid]},
+                  "data": {"analystVerdict": "true_positive"}},
         )
         assert resp.status_code == 200
 
@@ -38,7 +37,8 @@ class TestAnalystVerdict:
         body = client.post(
             f"{BASE}/threats/analyst-verdict",
             headers=auth_headers,
-            json={"filter": {"ids": [tid]}, "data": {"verdict": "false_positive"}},
+            json={"filter": {"ids": [tid]},
+                  "data": {"analystVerdict": "false_positive"}},
         ).json()
         assert "data" in body
 
@@ -120,31 +120,11 @@ class TestAddToBlacklist:
         resp = client.post(
             f"{BASE}/threats/add-to-blacklist",
             headers=auth_headers,
-            json={"filter": {"ids": [tid]}, "data": {}},
+            json={"filter": {"ids": [tid]}, "data": {"targetScope": "site"}},
         )
         assert resp.status_code == 200
 
 
-class TestMarkAsThreat:
-    def test_mark_as_threat_returns_200(self, client: TestClient, auth_headers: dict) -> None:
-        tid = _first_threat(client, auth_headers)["id"]
-        resp = client.post(
-            f"{BASE}/threats/mark-as-threat",
-            headers=auth_headers,
-            json={"filter": {"ids": [tid]}, "data": {}},
-        )
-        assert resp.status_code == 200
-
-
-class TestMarkAsResolved:
-    def test_mark_as_resolved_returns_200(self, client: TestClient, auth_headers: dict) -> None:
-        tid = _first_threat(client, auth_headers)["id"]
-        resp = client.post(
-            f"{BASE}/threats/mark-as-resolved",
-            headers=auth_headers,
-            json={"filter": {"ids": [tid]}, "data": {}},
-        )
-        assert resp.status_code == 200
 
 
 class TestThreatNotes:
@@ -192,7 +172,8 @@ class TestFetchFile:
         resp = client.post(
             f"{BASE}/threats/fetch-file",
             headers=auth_headers,
-            json={"filter": {"ids": [tid]}, "data": {}},
+            json={"filter": {"ids": [tid]},
+                  "data": {"password": "Probe-Passw0rd!"}},
         )
         assert resp.status_code == 200
 
@@ -203,7 +184,8 @@ class TestFetchFile:
         client.post(
             f"{BASE}/threats/fetch-file",
             headers=auth_headers,
-            json={"filter": {"ids": [tid]}, "data": {}},
+            json={"filter": {"ids": [tid]},
+                  "data": {"password": "Probe-Passw0rd!"}},
         )
         resp = client.get(f"{BASE}/threats/{tid}/download-from-cloud", headers=auth_headers)
         assert resp.status_code == 200
@@ -224,7 +206,8 @@ class TestDvThreatActions:
         resp = client.post(
             f"{BASE}/threats/dv-add-to-blacklist",
             headers=auth_headers,
-            json={"filter": {"ids": [tid]}, "data": {}},
+            json={"filter": {"ids": [tid]},
+                  "data": {"targetScope": "site", "hashes": ["a" * 40]}},
         )
         assert resp.status_code == 200
 
@@ -235,7 +218,8 @@ class TestDvThreatActions:
         resp = client.post(
             f"{BASE}/threats/dv-mark-as-threat",
             headers=auth_headers,
-            json={"filter": {"ids": [tid]}, "data": {}},
+            json={"filter": {"ids": [tid]},
+                  "data": {"status": "true_positive", "events": [{"id": tid}]}},
         )
         assert resp.status_code == 200
 
