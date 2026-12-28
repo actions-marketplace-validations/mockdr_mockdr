@@ -14,12 +14,14 @@ path, and a Splunk request that asked for JSON is passed straight through.
 
 from __future__ import annotations
 
+import re
 from urllib.parse import parse_qs
 from xml.sax.saxutils import escape
 
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from api.middleware.json_rewrite import rewrite_json_body
+from utils.asgi import buffered_body
 from utils.splunk.csv_output import render_splunk_csv
 from utils.splunk.xml_output import render_splunk_xml
 from utils.splunk_json import splunk_json
@@ -63,6 +65,10 @@ _CSV_COLLECTION = "/splunk/services/search/jobs"
 #: answers a search bar, and a search bar reads rows. An empty answer there
 #: is `204 No Content` with no body and no content type at all (measured).
 _CSV_DEFAULT_PATH = "/splunk/services/search/typeahead"
+
+#: One search job, as distinct from its collection and its sub-resources:
+#: splunkd answers it with a bare ``<entry>`` rather than a feed.
+_JOB_ENTITY = re.compile(r"^/splunk/services/search/(?:v2/)?jobs/(?!export/?$)[^/]+/?$")
 
 #: The `events` endpoint sorts its columns by name; `results` keeps the order
 #: the search produced, and a job entry keeps splunkd's own key order — which
@@ -187,7 +193,7 @@ class SplunkOutputModeMiddleware:
             # splunklib's post() puts every parameter, output_mode included,
             # into the form body; reading only the query string rendered every
             # SDK form POST as Atom XML. The body is replayed to the route.
-            body, receive = await _buffered_body(receive)
+            body, receive = await buffered_body(receive)
             form = parse_qs(body.decode("latin-1"))
             mode = _values(form, "output_mode").lower() or mode
             wants_json = mode == "json"
@@ -357,7 +363,7 @@ def _xml_body(payload: object, path: str) -> str:
     A job's results carry a blank line under the declaration; the same
     document served anywhere else does not (both measured).
     """
-    document = render_splunk_xml(payload)
+    document = render_splunk_xml(payload, bare_entry=bool(_JOB_ENTITY.match(path)))
     if not path.rstrip("/").startswith(_CSV_COLLECTION):
         return document.replace("?>\n\n", "?>\n", 1)
     return document
@@ -427,26 +433,3 @@ def _is_form_post(scope: Scope) -> bool:
         if name.lower() == b"content-type":
             return bool(value.startswith(_FORM_TYPE))
     return False
-
-
-async def _buffered_body(receive: Receive) -> tuple[bytes, Receive]:
-    """Read the request body, and a ``receive`` that replays it to the route."""
-    chunks: list[bytes] = []
-    more = True
-    while more:
-        message = await receive()
-        if message["type"] == "http.disconnect":
-            break
-        chunks.append(bytes(message.get("body", b"")))
-        more = bool(message.get("more_body"))
-    body = b"".join(chunks)
-    replayed = False
-
-    async def replay() -> Message:
-        nonlocal replayed
-        if replayed:
-            return await receive()
-        replayed = True
-        return {"type": "http.request", "body": body, "more_body": False}
-
-    return body, replay

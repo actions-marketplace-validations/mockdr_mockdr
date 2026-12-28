@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import random
+import zlib
 
 from faker import Faker
 
@@ -84,20 +85,34 @@ def seed_mde_machines(fake: Faker) -> list[str]:
         user_count = random.randint(2, 4)
         logged_on_users: list[dict] = []
         for _ in range(user_count):
-            logged_on_users.append({
+            entry = {
                 "accountName": fake.user_name(),
                 "domainName": "ACMECORP",
                 "logonType": random.choice(_LOGON_TYPES),
                 "firstSeen": rand_ago(30),
                 "lastSeen": rand_ago(1),
-            })
+            }
+            # Two independent draws let a user be first seen after they were
+            # last seen. Ordered after drawing, so the stream is unchanged.
+            entry["firstSeen"] = min(entry["firstSeen"], entry["lastSeen"])
+            logged_on_users.append(entry)
+        # The user S1 saw last on this machine is one of those logged on to
+        # it; the list was all invented names, so a pivot from the S1 agent's
+        # user to Defender found nobody. The name draw stays in the stream.
+        if agent.lastLoggedInUserName:
+            logged_on_users[0]["accountName"] = agent.lastLoggedInUserName
 
         # Random machine tags
         tag_count = random.randint(0, 3)
         machine_tags = random.sample(_TAG_POOL, tag_count)
 
-        # RBAC group from agent group
-        rbac_group_id = hash(agent.groupId) % 10000
+        # RBAC group from agent group. This was `hash(agent.groupId)`, and
+        # the builtin `hash` of a str is salted per process (PYTHONHASHSEED),
+        # so every restart gave every machine — and the Graph alert evidence
+        # and Splunk events that copy it — a different rbacGroupId. CRC-32 of
+        # the group id is the same number in every process and draws nothing
+        # from the seeded stream.
+        rbac_group_id = zlib.crc32(agent.groupId.encode()) % 10000
         rbac_group_name = agent.groupName
 
         # Determine last IP address

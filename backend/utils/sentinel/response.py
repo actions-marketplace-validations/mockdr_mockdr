@@ -14,8 +14,12 @@ are deep-merged over it. A client that reads any declared property finds it.
 from __future__ import annotations
 
 import json
+import re
+from contextvars import ContextVar, Token
 from functools import cache
 from pathlib import Path
+
+from starlette.responses import JSONResponse, Response
 
 _SUB = "00000000-0000-0000-0000-000000000000"
 _RG = "mockdr-rg"
@@ -25,6 +29,41 @@ _BASE = (
     f"/providers/Microsoft.OperationalInsights/workspaces/{_WS}"
     f"/providers/Microsoft.SecurityInsights"
 )
+
+#: The workspace a request addressed, as its path spelled it. ARM answers a
+#: resource's `id` under the subscription, resource group and workspace the
+#: request named; the mock answered every id under its own default workspace,
+#: so a client addressing `/subscriptions/<its own>/resourceGroups/<its own>`
+#: was handed ids that named someone else's, and a client that follows an
+#: `id` back went to a path it never used. ADR-012 keeps accepting any
+#: workspace — the mock has one, and serves it under every name — so the id
+#: echoes the one asked for. Outside a request (seeding) the default holds.
+_REQUEST_BASE: ContextVar[str] = ContextVar("sentinel_arm_base", default=_BASE)
+
+_WORKSPACE_PATH = re.compile(
+    r"^/sentinel(/subscriptions/[^/]+/resourceGroups/[^/]+"
+    r"/providers/Microsoft\.OperationalInsights/workspaces/[^/]+"
+    r"/providers/Microsoft\.SecurityInsights)(?:/|$)",
+    re.IGNORECASE,
+)
+
+
+def address_workspace(path: str) -> Token[str] | None:
+    """Make ids built for this request name the workspace its path names.
+
+    Returns:
+        The token to reset the context with, or None when the path names no
+        workspace.
+    """
+    match = _WORKSPACE_PATH.match(path)
+    return _REQUEST_BASE.set(match.group(1)) if match else None
+
+
+def release_workspace(token: Token[str] | None) -> None:
+    """Undo :func:`address_workspace` once the request is answered."""
+    if token is not None:
+        _REQUEST_BASE.reset(token)
+
 
 _FIXTURES = Path(__file__).resolve().parents[2] / "infrastructure" / "fixtures" / "sentinel"
 
@@ -69,6 +108,25 @@ _SYSTEM_DATA = {
     "lastModifiedByType": "User",
     "lastModifiedAt": "2024-01-01T00:00:00.0000000Z",
 }
+
+
+def _system_data(properties: dict) -> dict:
+    """ARM's ``systemData`` for a resource, dated by the resource's own clock.
+
+    An incident says when it was created and last modified
+    (``createdTimeUtc``, ``lastModifiedTimeUtc``); its systemData saying
+    otherwise would be a second, contradicting answer. A resource without
+    those keeps the fixed default.
+    """
+    data = dict(_SYSTEM_DATA)
+    created = properties.get("createdTimeUtc")
+    modified = properties.get("lastModifiedTimeUtc") or properties.get("lastModifiedUtc")
+    if isinstance(created, str) and created:
+        data["createdAt"] = created
+        data["lastModifiedAt"] = created
+    if isinstance(modified, str) and modified:
+        data["lastModifiedAt"] = modified
+    return data
 
 
 @cache
@@ -132,6 +190,11 @@ def _blank(default: object) -> object:
     return default
 
 
+def arm_id(resource_type: str, name: str) -> str:
+    """The fully qualified ARM id of a workspace resource, under the workspace addressed."""
+    return f"{_REQUEST_BASE.get()}/{resource_type}/{name}"
+
+
 def build_arm_resource(
     resource_type: str,
     name: str,
@@ -139,6 +202,8 @@ def build_arm_resource(
     *,
     etag: str = "",
     kind: str = "",
+    path: str = "",
+    type_name: str = "",
 ) -> dict:
     """Build a single ARM resource envelope, completed against the spec.
 
@@ -149,16 +214,30 @@ def build_arm_resource(
         etag:          Optional ETag value.
         kind:          Polymorphic discriminator (alert rules, templates,
                        data connectors); emitted at the top level as ARM does.
+        path:          The resource's path below the workspace provider, for a
+                       child resource (``incidents/{id}/comments/{name}``);
+                       defaults to ``{resource_type}/{name}``.
+        type_name:     The resource type ARM names, when it is not
+                       ``resource_type`` (``incidents/comments``).
 
     Returns:
         ARM resource dict.
     """
     fixture = _fixture_for(resource_type, kind)
-    defaults = {k: v for k, v in fixture.items() if k not in ("id", "name", "type", "etag", "kind")}
+    # systemData is left out of the spec defaults: the fixture's blank holds
+    # `""` for createdAt and lastModifiedAt, and completing over it first
+    # meant _SYSTEM_DATA below found every key present and filled nothing --
+    # every resource went out with `"createdAt": ""`, which no date-time
+    # parser reads (azure-mgmt-securityinsight raised DeserializationError on
+    # the first page of incidents).
+    defaults = {
+        k: v for k, v in fixture.items()
+        if k not in ("id", "name", "type", "etag", "kind", "systemData")
+    }
     result: dict = {
-        "id": f"{_BASE}/{resource_type}/{name}",
+        "id": f"{_REQUEST_BASE.get()}/{path}" if path else arm_id(resource_type, name),
         "name": name,
-        "type": f"Microsoft.SecurityInsights/{resource_type}",
+        "type": f"Microsoft.SecurityInsights/{type_name or resource_type}",
     }
     if kind:
         result["kind"] = kind
@@ -167,7 +246,9 @@ def build_arm_resource(
     result["properties"] = properties
     completed = deep_complete(defaults, result)
     if "systemData" in fixture:
-        completed["systemData"] = deep_complete(_SYSTEM_DATA, completed.get("systemData") or {})
+        completed["systemData"] = deep_complete(
+            _system_data(properties), completed.get("systemData") or {},
+        )
     return completed
 
 
@@ -191,6 +272,21 @@ def build_arm_list(
     return result
 
 
+def arm_deleted(existed: bool) -> Response:
+    """The answer to an ARM DELETE: 200 when something went, 204 when nothing was there.
+
+    Every Sentinel DELETE in the 2024-03-01 specification declares exactly
+    200 and 204, and ARM's convention for the pair is that a delete of a
+    resource that does not exist succeeds with `204 No Content` — the same
+    rule the Azure REST API guidelines state ("return a 204-No Content …
+    even if the URL identifies a resource that does not exist; do not return
+    404-Not Found"). The mock answered 404, which a client that deletes
+    idempotently, or retries a delete whose first answer it lost, reads as a
+    failure.
+    """
+    return JSONResponse({}) if existed else Response(status_code=204)
+
+
 def build_arm_error(code: str, message: str) -> dict:
     """Build an ARM error response body.
 
@@ -203,6 +299,31 @@ def build_arm_error(code: str, message: str) -> dict:
     """
     return {"error": {"code": code, "message": message}}
 
+
+
+def build_log_analytics_error(inner_code: str, message: str) -> dict:
+    """A Log Analytics query refusal, in the Logs query API's own envelope.
+
+    Not ARM's `{"error": {"code", "message"}}` alone: the Logs query API
+    answers a query it cannot run with `BadArgumentError` and the reason in
+    an `innererror` (learn.microsoft.com, Azure Monitor "Logs query
+    timeouts and errors": `{"error": {"message": "The request had some
+    invalid properties", "code": "BadArgumentError", "innererror": {"code":
+    "SyntaxError", "message": …}}}`).
+
+    Args:
+        inner_code: ``SyntaxError`` for a query that does not parse (or that
+                    this mock cannot evaluate), ``SemanticError`` for one that
+                    names what the workspace does not have.
+        message:    What was wrong.
+    """
+    return {
+        "error": {
+            "message": "The request had some invalid properties",
+            "code": "BadArgumentError",
+            "innererror": {"code": inner_code, "message": message},
+        },
+    }
 
 
 def build_log_analytics_response(

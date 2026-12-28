@@ -4,11 +4,14 @@ from __future__ import annotations
 import base64
 import binascii
 import logging
-import random
 import time
+import uuid
 from collections.abc import Callable
 from typing import Any
 
+from application.dev._scenario_rng import scenario_rng
+from application.dev.migrations import migrate_record
+from config import APP_VERSION
 from domain.account import Account
 from domain.activity import Activity
 from domain.agent import Agent
@@ -84,6 +87,7 @@ from domain.mde_indicator import MdeIndicator
 from domain.mde_investigation import MdeInvestigation
 from domain.mde_machine import MdeMachine
 from domain.mde_machine_action import MdeMachineAction
+from domain.mde_network_event import MdeNetworkEvent
 from domain.mde_oauth_client import MdeOAuthClient
 from domain.mde_software import MdeSoftware
 from domain.mde_vulnerability import MdeVulnerability
@@ -100,6 +104,7 @@ from domain.sentinel.watchlist import SentinelWatchlist
 from domain.site import Site
 from domain.splunk.hec_token import HecToken
 from domain.splunk.kv_collection import KVCollection
+from domain.splunk.lookup import LookupDefinition, LookupFile
 from domain.splunk.notable_event import NotableEvent
 from domain.splunk.saved_search import SavedSearch
 from domain.splunk.search_job import SearchJob
@@ -178,6 +183,7 @@ _TYPED_COLLECTIONS: dict[str, type] = {
     "mde_investigations": MdeInvestigation,
     "mde_software": MdeSoftware,
     "mde_vulnerabilities": MdeVulnerability,
+    "mde_network_events": MdeNetworkEvent,
     # Cortex XDR
     "xdr_incidents": XdrIncident,
     "xdr_alerts": XdrAlert,
@@ -247,6 +253,8 @@ _TYPED_COLLECTIONS: dict[str, type] = {
     "splunk_hec_tokens": HecToken,
     "splunk_indexes": SplunkIndex,
     "splunk_kv_collections": KVCollection,
+    "splunk_lookup_definitions": LookupDefinition,
+    "splunk_lookup_files": LookupFile,
     "splunk_notables": NotableEvent,
     "splunk_saved_searches": SavedSearch,
     "splunk_users": SplunkUser,
@@ -274,10 +282,15 @@ _RAW_COLLECTIONS = {
     "api_tokens",
     "star_rules",
     "remote_script_runs",
+    # A connect or disconnect still in flight: without it a restart left the
+    # agent `connecting` for ever.
+    "agent_network_requests",
     # CrowdStrike
     "cs_oauth_tokens",
     # Elastic Security
     "es_api_keys",
+    "es_tokens",
+    "es_refresh_tokens",
     # The management console's own settings, which `PUT /system/configuration`
     # changes: a console that forgot them on restart would answer a client
     # its own change had never happened.
@@ -298,6 +311,32 @@ _RAW_COLLECTIONS = {
     "splunk_fired_alerts",
     "graph_safe_links_policies",
     "graph_safe_attachments_policies",
+    # What a client wrote through the Elasticsearch index API: the indices it
+    # created (with their mappings, aliases and write counters) and the
+    # documents in them, keyed "{index}:{id}". Neither was registered, so
+    # with MOCKDR_PERSIST set — and across /_dev/export → /_dev/import — a
+    # client's own indices and documents were gone while the seeded alerts
+    # beside them survived, and the next search answered 404.
+    "es_indices",
+    "es_documents",
+}
+
+#: Store collections deliberately left out of the snapshot, and why. The
+#: coverage test holds every store collection to being either registered
+#: above or named here, so a new collection cannot be dropped by omission.
+_NOT_PERSISTED: dict[str, str] = {
+    # A scroll id or point in time is a handle on a search the node holds in
+    # memory; Elasticsearch loses them on restart too, and a client whose
+    # context is gone gets the 404 it already handles by searching again.
+    "es_search_contexts": (
+        "search contexts are node memory; a restart ends them in Elasticsearch too"
+    ),
+    # The mock's own traffic log behind GET /_dev/requests: a capped buffer
+    # of what this process served, not state a client created.
+    "request_logs": "the traffic log of this process, capped and diagnostic",
+    # Webhooks captured by POST /_dev/webhook-sink for a test to assert on
+    # while it runs; a capped capture buffer like the request log.
+    "webhook_sink": "a capped capture buffer for a running test",
 }
 
 # Collections whose values are raw bytes. `json.dump(default=str)` rendered
@@ -309,30 +348,109 @@ _BINARY_COLLECTIONS = {
 }
 
 
+#: Credentials a client was issued, kept across ``/_dev/reset``. ADR-013's
+#: pattern is one server per test session with ``reset()`` between tests, and
+#: the vendors' SDKs cache their token — falconpy and MSAL until it expires,
+#: splunklib its session key for the life of the service object. Emptying
+#: these on reset made every such client 401 on its first call after the
+#: first reset, a failure no real tenant produces. The OAuth clients and
+#: Splunk users they belong to are seeded with fixed ids, so they exist again
+#: after the reset; the token keeps its own expiry. ``generate_all`` itself
+#: still clears them: a restart without persistence, and the test suite's
+#: per-test seed, start with nobody signed in.
+_PRESERVED_ACROSS_RESET: tuple[str, ...] = (
+    "cs_oauth_tokens",
+    "mde_oauth_tokens",
+    "graph_oauth_tokens",
+    "sentinel_oauth_tokens",
+    "splunk_sessions",
+    # The Elasticsearch token service's pairs (2.6.0): elasticsearch-py and
+    # Kibana's own clients cache the access token for its twenty minutes
+    # and refresh with the refresh token, so a reset that dropped them
+    # refused the next call the way the four above once did.
+    "es_tokens",
+    "es_refresh_tokens",
+)
+
+
 def reset() -> dict:
     """Re-seed all in-memory repositories with the deterministic initial data set.
+
+    Issued OAuth tokens and Splunk sessions survive (see
+    ``_PRESERVED_ACROSS_RESET``); fault injection goes back to off.
 
     Returns:
         Dict with ``data.status`` confirming the reset.
     """
+    from api.middleware.fault_injection import reset_fault_config
     from api.routers.splunk.splunk_hec import reset_ack_state
+    from application.playbook.executor import stop as stop_playbook
     from application.webhooks.delivery_log import clear as clear_delivery_log
+    from infrastructure.housekeeping import sweep
     from infrastructure.seed import generate_all
-    generate_all()
+
+    # Stopped before the store is locked: a step under way holds the
+    # playbook's step lock while it waits for the store, and `stop` waits
+    # for the step.
+    stop_playbook()
+    # One store-wide critical section, so a request served during the reset
+    # sees the old data set or the new one — not a cleared store (404s, empty
+    # lists) or a half-seeded one. It used to see either: a scheduled
+    # re-seed (MOCKDR_RESEED_INTERVAL) under live traffic made that a matter
+    # of when, not whether.
+    with store._lock:
+        # Carried across, issued credentials would otherwise outlive their
+        # own expiry by as many resets as a test suite runs: forget the spent
+        # ones first, on the products' schedule (`infrastructure.housekeeping`).
+        sweep()
+        issued = {name: store.get_all_with_keys(name) for name in _PRESERVED_ACROSS_RESET}
+        generate_all()
+        for name, entries in issued.items():
+            for key, record in entries.items():
+                store.save(name, key, record)
     # Two pieces of state the store does not hold and `generate_all` cannot
     # reach, both of which the API serves back: HEC's per-channel ack ids and
     # the webhook delivery log.  A reset that leaves them is a reset that
     # answers 200 and hands the caller the previous scenario.
     reset_ack_state()
     clear_delivery_log()
+    # Fault injection is a test's chaos for the case it is testing, not a
+    # property of the simulated product: a test that set `error_rate=0.5`
+    # and reset afterwards left every later test answering half its requests
+    # with 500s.
+    reset_fault_config()
     # Deliberately *not* reset: the rate-limit and proxy configuration, which
     # are simulation settings a user set on purpose rather than data, and the
     # Prometheus counters, which are monotonic by definition.
     return {"data": {"status": "reset complete"}}
 
 
-def export_state() -> dict:
+#: Members of a proxy vendor's ``auth`` that are credentials for the real
+#: tenant behind it.
+_PROXY_SECRET_FIELDS = ("token", "client_secret", "password", "api_key", "key_secret")
+
+
+def _without_proxy_secrets(proxy: dict[str, Any]) -> dict[str, Any]:
+    """The proxy settings with every upstream credential emptied."""
+    vendors = {}
+    for name, vendor in (proxy.get("vendors") or {}).items():
+        auth = dict(vendor.get("auth") or {})
+        for secret in _PROXY_SECRET_FIELDS:
+            if auth.get(secret):
+                auth[secret] = ""
+        vendors[name] = {**vendor, "auth": auth}
+    return {**proxy, "vendors": vendors, "api_token": ""}
+
+
+def export_state(*, include_secrets: bool = True) -> dict:
     """Serialize the entire store to a JSON-safe dict.
+
+    Args:
+        include_secrets: Keep the recording proxy's upstream credentials.
+            Persistence needs them to survive a restart; ``GET /_dev/export``
+            leaves them out, because ``GET /_dev/proxy/config`` masks the
+            same values and the export handed them over in clear text to the
+            holder of a documented token.
 
     Returns:
         Dict mapping each collection name to a list of its records, plus
@@ -365,7 +483,8 @@ def export_state() -> dict:
     # Persist proxy config (vendor connections survive restarts).
     from application.proxy import queries as proxy_queries
     cfg = proxy_queries.get_config_raw()
-    snapshot["_proxy_config"] = record_dict(cfg)
+    proxy = record_dict(cfg)
+    snapshot["_proxy_config"] = proxy if include_secrets else _without_proxy_secrets(proxy)
 
     return snapshot
 
@@ -436,13 +555,68 @@ def import_state(snapshot: dict) -> dict:
     Returns:
         Dict with ``data.imported`` containing the total number of records loaded.
     """
+    # Checked before anything is cleared: a collection that is not a list
+    # used to raise half-way through, after `clear_all()`, leaving every
+    # client of the instance an empty store and a 500.
+    for collection in _TYPED_COLLECTIONS:
+        if not isinstance(snapshot.get(collection, []), list):
+            raise ValueError(f"'{collection}' must be a list of records")
+    activities = snapshot.get("activities") or []
+    if not isinstance(snapshot.get("_activity_order") or [], list) or not all(
+        isinstance(a, dict) for a in activities
+    ):
+        raise ValueError("'activities' and '_activity_order' must be lists")
+
+    # A running playbook would write the objects it holds into the store
+    # being loaded, as it would into a fresh seed (see `generate_all`).
+    # Stopped before the store is locked, as in `reset`.
+    from application.playbook.executor import stop as stop_playbook
+    stop_playbook()
+
+    # One critical section, as `reset` is: a request served during an import
+    # sees the old store or the new one. It saw the store cleared — 16
+    # concurrent clients against one import loop got 401s for half their
+    # requests, the API tokens being gone for the moment — or half loaded.
+    with store._lock:
+        return _import_state_locked(snapshot)
+
+
+#: Credentials kept across ``/_dev/import`` as well: the S1 API tokens (whose
+#: records carry their own role) beside the issued tokens a reset keeps. An
+#: import replaced them with whatever the snapshot carried -- nothing, for a
+#: partial one -- and since ``/_dev/reset`` and ``/_dev/import`` themselves
+#: need an admin token, the instance locked everyone out until a restart.
+_PRESERVED_ACROSS_IMPORT: tuple[str, ...] = ("api_tokens", *_PRESERVED_ACROSS_RESET)
+
+
+def _import_state_locked(snapshot: dict) -> dict:
+    """``import_state``'s body; the caller holds the store lock.
+
+    The credentials in ``_PRESERVED_ACROSS_IMPORT`` survive: a snapshot's own
+    are loaded, and every one this instance issued that the snapshot does not
+    carry is put back beside them.
+    """
+    issued = {name: store.get_all_with_keys(name) for name in _PRESERVED_ACROSS_IMPORT}
+    result = _load_snapshot(snapshot)
+    for name, entries in issued.items():
+        for key, record in entries.items():
+            if store.get(name, key) is None:
+                store.save(name, key, record)
+    return result
+
+
+def _load_snapshot(snapshot: dict) -> dict:
+    """Clear the store and load *snapshot* into it."""
     store.clear_all()
     total = 0
     skipped = 0
 
+    migrated = 0
     for collection, cls in _TYPED_COLLECTIONS.items():
         records = snapshot.get(collection, [])
         for record in records:
+            # An older release's spelling of the same state, in this one's.
+            migrated += migrate_record(collection, record)
             try:
                 obj = cls(**record)
                 store.save(collection, _store_key(collection, obj), obj)
@@ -495,16 +669,41 @@ def import_state(snapshot: dict) -> dict:
     if proxy_snapshot and isinstance(proxy_snapshot, dict):
         try:
             from application.proxy import commands as proxy_commands
+            from application.proxy import queries as proxy_queries
             mode = proxy_snapshot.get("mode", "off")
+            current = record_dict(proxy_queries.get_config_raw()).get("vendors", {})
             vendors = []
             for _k, vc in proxy_snapshot.get("vendors", {}).items():
                 if isinstance(vc, dict):
-                    vendors.append(vc)
+                    vendors.append(_keep_current_secrets(vc, current.get(vc.get("vendor"))))
             proxy_commands.set_config(mode=mode, vendors=vendors if vendors else None)
         except Exception:
             logger.warning("Failed to restore proxy config from snapshot", exc_info=True)
 
-    return {"data": {"imported": total, "skipped": skipped}}
+    if migrated:
+        logger.info(
+            "Rewrote %d record(s) from %s's vocabulary to %s's",
+            migrated, snapshot.get("_version") or "an older release", APP_VERSION,
+        )
+    return {"data": {"imported": total, "skipped": skipped, "migrated": migrated}}
+
+
+def _keep_current_secrets(vendor: dict, current: dict | None) -> dict:
+    """Fill the credentials an export left out from the running config.
+
+    ``GET /_dev/export`` empties them, so importing it back into the same
+    instance would otherwise sign the proxy out of every upstream.
+    """
+    if not current or current.get("base_url") != vendor.get("base_url"):
+        return vendor
+    auth = dict(vendor.get("auth") or {})
+    current_auth = current.get("auth") or {}
+    if auth.get("type", current_auth.get("type")) != current_auth.get("type"):
+        return vendor
+    for secret in _PROXY_SECRET_FIELDS:
+        if not auth.get(secret) and current_auth.get(secret):
+            auth[secret] = current_auth[secret]
+    return {**vendor, "auth": auth}
 
 
 def _save_agent(agent: Agent) -> None:
@@ -534,13 +733,16 @@ def trigger_scenario(scenario: str) -> dict:
         Dict with ``data`` containing the scenario name and affected count, or
         an error key if the scenario name is unknown.
     """
+    # Each run draws from its own generator (see `_scenario_rng`): the shared
+    # `random` made the targets depend on every request served since the reset.
+    rng = scenario_rng(scenario)
     if scenario == "mass_infection":
         agents = agent_repo.list_all()
-        targets = random.sample(agents, min(20, len(agents)))
+        targets = rng.sample(agents, min(20, len(agents)))
         for agent in targets:
             agent.isInfected = True
             agent.infected = True
-            agent.activeThreats = random.randint(1, 5)
+            agent.activeThreats = rng.randint(1, 5)
             _save_agent(agent)
         activity_repo.create(
             activity_type=5100,
@@ -550,7 +752,7 @@ def trigger_scenario(scenario: str) -> dict:
 
     if scenario == "agent_offline":
         agents = agent_repo.list_all()
-        targets = random.sample(agents, max(1, len(agents) // 3))
+        targets = rng.sample(agents, max(1, len(agents) // 3))
         for agent in targets:
             agent.networkStatus = "disconnected"
             agent.isActive = False
@@ -584,11 +786,11 @@ def trigger_scenario(scenario: str) -> dict:
 
     if scenario == "apt_campaign":
         agents = agent_repo.list_all()
-        targets = random.sample(agents, min(10, len(agents)))
+        targets = rng.sample(agents, min(10, len(agents)))
         for agent in targets:
             agent.isInfected = True
             agent.infected = True
-            agent.activeThreats = random.randint(3, 8)
+            agent.activeThreats = rng.randint(3, 8)
             agent.networkStatus = "disconnected"
             _save_agent(agent)
         activity_repo.create(
@@ -602,7 +804,7 @@ def trigger_scenario(scenario: str) -> dict:
     if scenario == "compliance_drift":
         devices = store.get_all("graph_managed_devices")
         target_count = max(1, int(len(devices) * 0.30))
-        targets = random.sample(devices, min(target_count, len(devices)))
+        targets = rng.sample(devices, min(target_count, len(devices)))
         for device in targets:
             device.complianceState = "noncompliant"  # type: ignore[attr-defined]
             store.save("graph_managed_devices", device.id, device)
@@ -611,7 +813,7 @@ def trigger_scenario(scenario: str) -> dict:
     if scenario == "mfa_gap":
         details = store.get_all("graph_user_registration_details")
         target_count = max(1, int(len(details) * 0.40))
-        targets = random.sample(details, min(target_count, len(details)))
+        targets = rng.sample(details, min(target_count, len(details)))
         for detail in targets:
             detail.isMfaRegistered = False  # type: ignore[attr-defined]
             detail.isMfaCapable = False  # type: ignore[attr-defined]
@@ -622,14 +824,13 @@ def trigger_scenario(scenario: str) -> dict:
 
     if scenario == "risky_signin_wave":
         from domain.graph.sign_in_log import GraphSignInLog
-        from infrastructure.seeders.graph.graph_shared import graph_uuid
         from utils.dt import utc_now
 
         users = store.get_all("graph_users")
         created = 0
         for _ in range(20):
-            entry_id = graph_uuid()
-            user = random.choice(users) if users else None
+            entry_id = str(uuid.UUID(int=rng.getrandbits(128), version=4))
+            user = rng.choice(users) if users else None
             log = GraphSignInLog(
                 id=entry_id,
                 createdDateTime=utc_now(),
@@ -640,7 +841,7 @@ def trigger_scenario(scenario: str) -> dict:
                 ),
                 userId=getattr(user, "id", "") if user else "",
                 appDisplayName="Microsoft 365 Portal",
-                ipAddress=f"198.51.100.{random.randint(1, 254)}",
+                ipAddress=f"198.51.100.{rng.randint(1, 254)}",
                 clientAppUsed="Browser",
                 status={"errorCode": 0, "failureReason": ""},
                 riskLevelDuringSignIn="high",

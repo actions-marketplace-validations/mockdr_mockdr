@@ -31,6 +31,7 @@ __all__ = [
     "apply_graph_filter",
     "apply_odata_count",
     "apply_odata_search",
+    "require_advanced_query",
 ]
 
 def select_fields(record: dict | None, select: str | None) -> dict | None:
@@ -53,14 +54,41 @@ def select_fields(record: dict | None, select: str | None) -> dict | None:
 # Lambda pre-processor
 # ---------------------------------------------------------------------------
 
-# The leading \b matters for more than tidiness: without it the engine retries
-# the match at every offset inside a long word run, and each retry scans to the
-# end — quadratic. A 32KB filter took 2.8s to reject, so a handful of concurrent
-# requests could stall a worker. Anchoring to a word start makes it linear.
+# The leading anchor matters for more than tidiness: without it the engine
+# retries the match at every offset inside a long word run, and each retry
+# scans to the end — quadratic. A 32KB filter took 2.8s to reject, so a handful
+# of concurrent requests could stall a worker. `\b` fixed that for a run of
+# letters but not for `a/a/a/...`, where every segment starts a word: 32KB of
+# it took over 7s across the three patterns below. `(?<![\w/])` anchors to the
+# start of the whole path instead, which is linear for both.
+
+#: A literal operand: a quoted string, or an unquoted GUID, number or keyword
+#: (``assignedLicenses/any(s:s/skuId eq 184efa21-98c3-...)`` is the docs' own
+#: example, and the quoted-only pattern refused it).
+_LITERAL = r"('(?:[^']|'')*'|[\w.:+-]+)"
+
 _LAMBDA_RE = re.compile(
-    r"\b(\w[\w/]*)/any\s*\(\s*(\w+)\s*:\s*\2/(\w+)\s+"
+    r"(?<![\w/])(\w[\w/]*)/any\s*\(\s*(\w+)\s*:\s*\2/(\w+)\s+"
     r"(eq|ne|gt|ge|lt|le)\s+"
-    r"'([^']*)'\s*\)",
+    + _LITERAL + r"\s*\)",
+    re.IGNORECASE,
+)
+
+#: A lambda over a collection of primitives, where the range variable is the
+#: member itself: ``groupTypes/any(c:c eq 'Unified')``,
+#: ``businessPhones/any(p:startswith(p, '44'))``. Both forms are documented
+#: (https://learn.microsoft.com/en-us/graph/filter-query-parameter, "any"
+#: tables) and the mock refused them with a parse error. ``ne`` is left out:
+#: ``any(c: c ne 'x')`` means "some member differs", which the flat rewrite
+#: below cannot say.
+_PRIMITIVE_LAMBDA_RE = re.compile(
+    r"(?<![\w/])(\w[\w/]*)/any\s*\(\s*(\w+)\s*:\s*\2\s+(eq|gt|ge|lt|le)\s+"
+    + _LITERAL + r"\s*\)",
+    re.IGNORECASE,
+)
+_PRIMITIVE_LAMBDA_FUNC_RE = re.compile(
+    r"(?<![\w/])(\w[\w/]*)/any\s*\(\s*(\w+)\s*:\s*(startswith|endswith|contains)\s*\(\s*\2\s*,\s*"
+    r"('(?:[^']|'')*')\s*\)\s*\)",
     re.IGNORECASE,
 )
 
@@ -71,9 +99,18 @@ def _preprocess_lambda(filter_str: str) -> str:
     ``assignedLicenses/any(l: l/skuId eq '...')``
     →  ``_lambda_match_assignedLicenses_skuId eq '...'``
 
-    The actual matching is handled by :func:`_match_lambda_field`.
+    and, over a collection of primitives,
+
+    ``groupTypes/any(c: c eq 'Unified')`` → ``groupTypes eq 'Unified'``
+    ``businessPhones/any(p: startswith(p, '44'))`` → ``startswith(businessPhones, '44')``
+
+    which mean the same thing, because a comparison against a list-valued
+    field matches when any member does (``utils/mde_odata._match_clause``).
+    The sub-property form is resolved by :func:`_match_lambda_field`.
     """
-    return _LAMBDA_RE.sub(r"_lambda_\1_\3 \4 '\5'", filter_str)
+    rewritten = _LAMBDA_RE.sub(r"_lambda_\1_\3 \4 \5", filter_str)
+    rewritten = _PRIMITIVE_LAMBDA_RE.sub(r"\1 \3 \4", rewritten)
+    return _PRIMITIVE_LAMBDA_FUNC_RE.sub(r"\3(\1, \4)", rewritten)
 
 
 def _normalise_slash_paths(filter_str: str) -> str:
@@ -151,7 +188,8 @@ def apply_graph_filter(records: list[dict], filter_str: str) -> list[dict]:
     # try/finally: a malformed filter now raises, and leaking the synthetic
     # _lambda_* keys back to the caller would corrupt the records themselves.
     try:
-        result = apply_odata_filter(records, processed)
+        # Graph documents `in` (filter-query-parameter: "In (`in`)").
+        result = apply_odata_filter(records, processed, allow_in=True)
     finally:
         if has_lambda:
             for record in records:
@@ -170,13 +208,24 @@ def apply_odata_count(
     records: list[dict],
     count_param: bool | str | None,
     consistency_level: str | None = None,
+    *,
+    refuse_without_header: bool = False,
 ) -> int | None:
     """Return the total count if ``$count=true`` and ConsistencyLevel allows it.
 
+    On directory objects Graph counts only in an advanced query, and without
+    the header it "silently ignores the $count query parameter (?$count=true)"
+    (https://learn.microsoft.com/en-us/graph/aad-advanced-queries#error-handling-for-advanced-queries-on-directory-objects).
+    The mock answered 400 there instead, on the stated belief that Graph
+    rejects it; the documented answer is a 200 without ``@odata.count``.
+
     Args:
-        records:           All records (pre-filter).
-        count_param:       Value of the ``$count`` query parameter.
-        consistency_level: Value of the ``ConsistencyLevel`` header.
+        records:               All records (pre-filter).
+        count_param:           Value of the ``$count`` query parameter.
+        consistency_level:     Value of the ``ConsistencyLevel`` header.
+        refuse_without_header: Keep the earlier 400 for a route whose product
+                               behaviour has not been measured (Intune's
+                               managedDevices), rather than change it unseen.
 
     Returns:
         Total count, or ``None`` if ``$count`` is not requested or the header
@@ -188,10 +237,9 @@ def apply_odata_count(
     if not count_requested:
         return None
 
-    # Graph rejects $count on directory objects unless the caller opts into
-    # eventual consistency. Answering anyway would let an integration ship a
-    # request that real Graph refuses.
-    if not consistency_level or consistency_level.lower() != "eventual":
+    if not _is_eventual(consistency_level):
+        if not refuse_without_header:
+            return None
         raise HTTPException(
             status_code=400,
             detail=build_graph_error_response(
@@ -202,6 +250,76 @@ def apply_odata_count(
         )
 
     return len(records)
+
+
+def _is_eventual(consistency_level: str | None) -> bool:
+    """Whether the caller opted into eventual consistency."""
+    return (consistency_level or "").strip().lower() == "eventual"
+
+
+#: Filter operators that directory objects serve only in an advanced query
+#: (https://learn.microsoft.com/en-us/graph/aad-advanced-queries#query-scenarios-that-require-advanced-query-capabilities:
+#: "Use of $filter with the endsWith operator", "with ne and not operators").
+_ADVANCED_OPERATOR = re.compile(r"\b(endsWith)\s*\(|\s(ne)\s|\b(not)\b", re.IGNORECASE)
+_QUOTED = re.compile(r"'(?:[^']|'')*'")
+
+
+def require_advanced_query(
+    *,
+    filter_str: str | None,
+    orderby: str | None,
+    search: str | None,
+    count_param: bool | str | None,
+    consistency_level: str | None,
+) -> None:
+    """Refuse a directory query that needs the advanced query parameters.
+
+    "The requestor must set the ConsistencyLevel header to eventual and,
+    except for $search, use the $count query parameter"; without them "the
+    request returns an error"
+    (https://learn.microsoft.com/en-us/graph/aad-advanced-queries). The mock
+    checked the header only for ``$count`` and served ``$search``,
+    ``endsWith``, ``ne``, ``not`` and ``$filter`` with ``$orderby`` to any
+    caller -- so an integration could ship a query production refuses.
+
+    The ``$search`` and ``endsWith`` messages are the documented ones; ``ne``
+    and ``not`` take the ``endsWith`` wording with their own operator, and
+    ``$filter`` with ``$orderby`` a message of the same family, as the docs
+    record neither verbatim.
+
+    Raises:
+        HTTPException: 400 ``Request_UnsupportedQuery``.
+    """
+    eventual = _is_eventual(consistency_level)
+    if search and search.strip() and not eventual:
+        raise HTTPException(status_code=400, detail=build_graph_error_response(
+            "Request_UnsupportedQuery",
+            "Request with $search query parameter only works through MSGraph with a "
+            "special request header: 'ConsistencyLevel: eventual'",
+        ))
+    counted = str(count_param).lower() in ("true", "1") if count_param else False
+    if eventual and counted:
+        return
+    if not filter_str or not filter_str.strip():
+        return
+    match = _ADVANCED_OPERATOR.search(_QUOTED.sub("''", filter_str))
+    if match:
+        operator = next(group for group in match.groups() if group)
+        raise HTTPException(status_code=400, detail=build_graph_error_response(
+            "Request_UnsupportedQuery",
+            f"Operator '{operator}' is not supported because the required parameters "
+            f"might be missing. Try adding $count=true query parameter and "
+            f"ConsistencyLevel:eventual header. Refer to "
+            f"https://aka.ms/graph-docs/advanced-queries for more information",
+        ))
+    if orderby and orderby.strip():
+        raise HTTPException(status_code=400, detail=build_graph_error_response(
+            "Request_UnsupportedQuery",
+            "Sorting and filtering in the same query is not supported because the "
+            "required parameters might be missing. Try adding $count=true query "
+            "parameter and ConsistencyLevel:eventual header. Refer to "
+            "https://aka.ms/graph-docs/advanced-queries for more information",
+        ))
 
 
 # ---------------------------------------------------------------------------

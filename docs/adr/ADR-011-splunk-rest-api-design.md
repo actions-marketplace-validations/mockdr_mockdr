@@ -33,7 +33,8 @@ All three auth schemes are supported:
   `analyst`, `viewer`) stored in the `splunk_users` collection.
 - **Bearer sessions** are created via `POST /services/auth/login` and stored
   in the `splunk_sessions` collection with a configurable TTL
-  (`SPLUNK_SESSION_TTL_SECONDS`, default 8 hours).
+  (`SPLUNK_SESSION_TTL_SECONDS`, default one hour of idle time, as
+  splunkd's `sessionTimeout`; every use restarts it).
 - **HEC tokens** are stored in the `splunk_hec_tokens` collection and
   validated by a separate `require_hec_auth` dependency.
 
@@ -55,6 +56,15 @@ Complex SPL (subsearches, lookups, macros, eval expressions, transaction,
 tstats) is out of scope. Unsupported commands return an empty result set
 with an informational message rather than an error, matching Splunk's
 lenient parsing behaviour for unknown commands in saved searches.
+
+> **Amended (2.6.0).** The scope grew and the leniency went. The engine now
+> runs `eval`, `where`, `streamstats`, `timechart` and the rest listed in
+> the [Splunk integration guide](../splunk-integration-guide.md), and a
+> command it does not implement is refused the way splunkd refuses an
+> unknown one — `400` with a `FATAL` message `Unknown search command '…'`,
+> measured against splunkd — because an empty result reads as "nothing
+> matched". A REST search must also open with a command (`search …` or
+> `| …`).
 
 ### Endpoint Coverage
 

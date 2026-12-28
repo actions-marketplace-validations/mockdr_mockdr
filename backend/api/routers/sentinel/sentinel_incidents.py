@@ -3,16 +3,17 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from api.sentinel_auth import require_sentinel_auth
 from application.sentinel.commands import comments as comment_cmds
 from application.sentinel.commands import incidents as incident_cmds
 from application.sentinel.queries import incidents as incident_queries
+from domain.sentinel.incident_comment import comment_key
 from repository.sentinel.incident_comment_repo import sentinel_incident_comment_repo
 from repository.sentinel.incident_repo import sentinel_incident_repo
 from utils.sentinel.preconditions import check_if_match
-from utils.sentinel.response import build_arm_error, build_arm_resource
+from utils.sentinel.response import arm_deleted, build_arm_error, build_arm_resource
 from utils.vendor_errors import build_vendor_error
 
 router = APIRouter(tags=["Sentinel Incidents"])
@@ -76,10 +77,11 @@ async def create_or_update_incident(
     workspace: str,
     incident_id: str,
     request: Request,
+    response: Response,
     api_version: str = Query(default="2024-03-01", alias="api-version"),
     _auth: dict = Depends(require_sentinel_auth),
 ) -> dict:
-    """Create or update an incident."""
+    """Create an incident, or replace the one there."""
     body = await request.json()
     if not isinstance(body, dict):
         # A JSON null or array reached `.get` on the wrong type and 500ed.
@@ -90,9 +92,26 @@ async def create_or_update_incident(
     existing = sentinel_incident_repo.get(incident_id)
     if existing is not None:
         check_if_match(request.headers.get("if-match"), existing.etag)
-    properties = body.get("properties", {})
-    incident_cmds.create_or_update_incident(incident_id, properties)
-    return incident_queries.get_incident(incident_id) or {}
+    properties = body.get("properties")
+    missing = incident_cmds.missing_required(properties)
+    if missing:
+        # The spec marks these Required; ARM refuses a body without them.
+        # The code is the repo's ARM 400 — Microsoft does not document the
+        # one Sentinel answers here.
+        raise HTTPException(
+            status_code=400,
+            detail=build_arm_error(
+                "BadRequest",
+                "Required properties are missing: "
+                + ", ".join(f"'properties.{name}'" for name in missing),
+            ),
+        )
+    incident, created = incident_cmds.create_or_update_incident(
+        incident_id, cast(dict[str, Any], properties),
+    )
+    # Create Or Update answers 201 for a new incident and 200 for a replaced one.
+    response.status_code = 201 if created else 200
+    return incident_queries.get_incident(incident.incident_id) or {}
 
 
 @router.delete(_WS + "/incidents/{incident_id}")
@@ -103,14 +122,9 @@ def delete_incident(
     incident_id: str,
     api_version: str = Query(default="2024-03-01", alias="api-version"),
     _auth: dict = Depends(require_sentinel_auth),
-) -> dict:
+) -> Response:
     """Delete an incident."""
-    if not incident_cmds.delete_incident(incident_id):
-        raise HTTPException(
-            status_code=404,
-            detail=build_arm_error("ResourceNotFound", f"Incident '{incident_id}' not found"),
-        )
-    return {}
+    return arm_deleted(incident_cmds.delete_incident(incident_id))
 
 
 # ── Incident sub-resources ────────────────────────────────────────────────
@@ -185,7 +199,7 @@ def get_incident_comment(
     result = incident_queries.get_incident_comments(incident_id)
     comments = result.get("value", [])
     for c in comments:
-        if c.get("name") == comment_id or c.get("id", "").endswith(f"/{comment_id}"):
+        if str(c.get("name", "")).casefold() == comment_id.casefold():
             return cast(dict[str, Any], c)
     raise HTTPException(
         status_code=404,
@@ -201,6 +215,7 @@ async def create_or_update_comment(
     incident_id: str,
     comment_id: str,
     request: Request,
+    response: Response,
     api_version: str = Query(default="2024-03-01", alias="api-version"),
     _auth: dict = Depends(require_sentinel_auth),
 ) -> dict:
@@ -212,9 +227,20 @@ async def create_or_update_comment(
             status_code=400,
             detail=build_vendor_error("sentinel", 400, "Request body must be a JSON object"),
         )
-    known = sentinel_incident_comment_repo.get(comment_id)
+    parent = sentinel_incident_repo.get(incident_id)
+    if parent is None:
+        # A comment is a child of its incident; there is nothing to attach
+        # it to. It used to be stored anyway, orphaned.
+        raise HTTPException(
+            status_code=404,
+            detail=build_arm_error("ResourceNotFound", f"Incident '{incident_id}' not found"),
+        )
+    # The incident's own name, whatever case the path spelled it in.
+    incident_id = parent.incident_id
+    known = sentinel_incident_comment_repo.get(comment_key(incident_id, comment_id))
     if known is not None:
         check_if_match(request.headers.get("if-match"), known.etag)
+    response.status_code = 200 if known is not None else 201
     message = body.get("properties", {}).get("message", "")
     comment = comment_cmds.create_or_update_comment(
         incident_id, comment_id, message, str(_auth.get("client_id", "")),
@@ -224,7 +250,7 @@ async def create_or_update_comment(
         "author": incident_queries.client_info(comment),
         "createdTimeUtc": comment.created_time_utc,
         "lastModifiedTimeUtc": comment.last_modified_time_utc,
-    }, etag=comment.etag)
+    }, etag=comment.etag, **incident_queries.comment_address(incident_id, comment.comment_id))
 
 
 @router.delete(_WS + "/incidents/{incident_id}/comments/{comment_id}")
@@ -236,10 +262,15 @@ def delete_incident_comment(
     comment_id: str,
     api_version: str = Query(default="2024-03-01", alias="api-version"),
     _auth: dict = Depends(require_sentinel_auth),
-) -> dict:
+) -> Response:
     """Delete a comment."""
-    comment_cmds.delete_comment(comment_id)
-    return {}
+    parent = sentinel_incident_repo.get(incident_id)
+    if parent is None:
+        raise HTTPException(
+            status_code=404,
+            detail=build_arm_error("ResourceNotFound", f"Incident '{incident_id}' not found"),
+        )
+    return arm_deleted(comment_cmds.delete_comment(parent.incident_id, comment_id))
 
 
 # ── Relations ─────────────────────────────────────────────────────────────

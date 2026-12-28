@@ -7,6 +7,30 @@ plus ``resources`` and ``errors`` arrays.
 from __future__ import annotations
 
 import uuid
+from contextvars import ContextVar, Token
+
+#: The trace id of the request being answered. Falcon sends the same id in
+#: the ``X-CS-TRACEID`` header and in the body's ``meta.trace_id`` (psfalcon
+#: issue #442 shows both on one response); the rate-limit middleware sets it
+#: for each /cs request so the header and every envelope built for that
+#: request agree.
+_TRACE_ID: ContextVar[str | None] = ContextVar("cs_trace_id", default=None)
+
+
+def set_trace_id(trace_id: str) -> Token[str | None]:
+    """Make *trace_id* the one this request's envelopes carry."""
+    return _TRACE_ID.set(trace_id)
+
+
+def reset_trace_id(token: Token[str | None]) -> None:
+    """Forget the trace id :func:`set_trace_id` set."""
+    _TRACE_ID.reset(token)
+
+
+def current_trace_id() -> str:
+    """This request's trace id, or a fresh one outside a request."""
+    return _TRACE_ID.get() or str(uuid.uuid4())
+
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -29,7 +53,7 @@ def _build_meta(
     meta: dict = {
         "query_time": query_time,
         "powered_by": "crowdstrike-api",
-        "trace_id": str(uuid.uuid4()),
+        "trace_id": current_trace_id(),
     }
     if pagination is not None:
         meta["pagination"] = pagination
@@ -166,3 +190,22 @@ def require_list(body: object, key: str) -> list:
             detail=build_cs_error_response(400, f"{key} must be an array"),
         )
     return value
+
+
+def query_ids(values: list[str] | None) -> list[str]:
+    """The ids a Falcon query string carries, however it spells them.
+
+    Falcon declares every ``ids`` query parameter as an array with
+    ``collectionFormat: multi`` — gofalcon serialises it as
+    ``?ids=a&ids=b&ids=c`` (``swag.JoinByFormat(idsIC, "multi")`` in, for
+    one, ``falcon/client/hosts/get_device_details_v2_parameters.go``). The
+    routes declared ``ids`` as a single string, so FastAPI kept only the
+    last repetition: three ids asked for, one entity answered, and a 200
+    that looked complete. Each repetition is now read, and a repetition
+    that is itself comma-separated is still split, because the mock has
+    always accepted that spelling and clients written against it send it.
+    """
+    out: list[str] = []
+    for value in values or []:
+        out.extend(part.strip() for part in str(value).split(",") if part.strip())
+    return out

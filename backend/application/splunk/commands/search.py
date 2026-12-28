@@ -6,10 +6,12 @@ import re
 import time
 import uuid
 
+from application.splunk.queries.lookups import resolve_lookup
 from domain.splunk.search_job import SearchJob
 from repository.splunk.notable_event_repo import notable_event_repo
 from repository.splunk.search_job_repo import search_job_repo
 from repository.splunk.splunk_event_repo import splunk_event_repo
+from utils.splunk.spl_data_cmds import chart_field_metadata
 from utils.splunk.spl_exec import (
     aggregation_aliases,
     execute_pipeline,
@@ -22,6 +24,7 @@ from utils.splunk.spl_parser import (
     parse_spl,
     resolve_relative_time,
 )
+from utils.splunk.spl_sources import EventSelector, LookupTable
 
 #: What splunkd says about a `latest_time` it will not take — the same line
 #: whether the value is unreadable or merely not after `earliest_time`.
@@ -40,6 +43,33 @@ class UnknownSearchCommandError(ValueError):
         """Record the command name, for splunkd's own wording."""
         self.command = command
         super().__init__(f"Unknown search command '{command}'.")
+
+
+#: The command name splunkd reads off the front of a search string.
+_LEADING_NAME = re.compile(r"[A-Za-z_][\w-]*")
+
+
+def require_leading_command(search: str) -> None:
+    """Refuse a REST search that does not open with a command.
+
+    Over REST the ``search`` parameter is the SPL itself; only Splunk Web
+    prepends the implicit ``search``. Measured on splunkd (oneshot, normal,
+    export and v2 alike): ``index=main | head 1`` answers 400
+    ``Unknown search command 'index'.`` while ``search index=main | head 1``
+    and ``| makeresults`` run. The mock ran all three. A leading macro is
+    let through — its expansion decides, and that was not measured.
+
+    Raises:
+        UnknownSearchCommandError: If the search opens with no command.
+    """
+    text = search.lstrip()
+    if text.startswith(("|", "`")):
+        return
+    first = text.split(None, 1)[0] if text else ""
+    if first.lower() == "search":
+        return
+    match = _LEADING_NAME.match(text)
+    raise UnknownSearchCommandError(match.group(0) if match else first)
 
 
 class InvalidTimeParameterError(ValueError):
@@ -124,6 +154,17 @@ def create_search_job(
         parsed.from_search_string = False
 
     events, results, messages = _execute_query(parsed)
+    scanned = len(events)
+    if not _transforms(parsed) and not _generates_its_own_rows(parsed):
+        # "eventCount: The number of events returned by the search" (REST
+        # reference, search/jobs/{search_id}). A search with no transforming
+        # command returns events -- the rows its streaming commands left --
+        # and the reference's own example of one has eventCount equal to
+        # resultCount (287 and 287). `| head 25` over 529 matches reported
+        # eventCount 529 and served all 529 from /events. A transforming
+        # search keeps the events it consumed: the reference's `| chart ...
+        # | head 5` answers eventCount 1363, resultCount 4.
+        events = results
     # splunkd marks a search that could not run FAILED; a client polling
     # dispatchState saw DONE here and concluded the empty result set was the
     # answer. The job entry repeats the FATAL line as an ERROR — the results
@@ -145,7 +186,9 @@ def create_search_job(
         # the pipeline produced. A transforming search makes them differ.
         event_count=len(events),
         result_count=len(results),
-        scan_count=len(events),
+        # "The number of events that are scanned or read off disk": what the
+        # search terms matched, before any command narrowed it.
+        scan_count=scanned,
         results=results,
         events=events,
         messages=messages,
@@ -263,13 +306,71 @@ def delete_search_job(sid: str) -> bool:
 
 #: Commands that produce their own rows rather than reading events. A search
 #: that starts with one matches nothing, however many events the index holds.
-_GENERATING_COMMANDS = frozenset({"makeresults"})
+_GENERATING_COMMANDS = frozenset({"makeresults", "inputlookup", "tstats"})
+
+
+#: The transforming commands this executor implements: each turns events into
+#: a table of results ("Command types", Splunk Search Manual -- stats,
+#: timechart, top and rare among them). Every other command streams events
+#: or reorders them.
+_TRANSFORMING_COMMANDS = frozenset({
+    "stats", "timechart", "top", "rare", "chart", "tstats",
+})
+
+
+def _transforms(parsed: SPLQuery) -> bool:
+    """Whether the pipeline contains a transforming command."""
+    return any(c.name in _TRANSFORMING_COMMANDS for c in parsed.commands)
 
 
 def _generates_its_own_rows(parsed: SPLQuery) -> bool:
     """Whether the search begins with a generating command."""
     first = parsed.commands[0].name if parsed.commands else ""
     return first in _GENERATING_COMMANDS and parsed.search_expr is None
+
+
+class StoreSources:
+    """What a search reads beyond its own events: lookups, the index, subsearches.
+
+    A subsearch runs over the outer search's time range unless it names its
+    own, as splunkd runs one (Search Manual, "About subsearches").
+    """
+
+    def __init__(self, earliest_time: str = "", latest_time: str = "") -> None:
+        """Remember the outer search's time range, for its subsearches."""
+        self.earliest_time = earliest_time
+        self.latest_time = latest_time
+
+    def lookup(self, name: str) -> LookupTable | None:
+        """The table a lookup name resolves to."""
+        return resolve_lookup(name)
+
+    def events(self, selector: EventSelector) -> list[dict]:
+        """Indexed events, as the search clause reads them."""
+        return _select_events(selector)
+
+    def subsearch(self, spl: str) -> tuple[list[dict], list[dict]]:
+        """Run a subsearch and return its rows and messages."""
+        parsed = parse_spl(spl)
+        if parsed.unknown_command:
+            return [], [{
+                "type": "FATAL",
+                "text": f"Unknown search command '{parsed.unknown_command}'.",
+            }]
+        if not parsed.earliest_time and not parsed.latest_time:
+            parsed.earliest_time = self.earliest_time
+            parsed.latest_time = self.latest_time
+        _events, results, messages = _execute_query(parsed)
+        return results, messages
+
+
+def _window(parsed: SPLQuery) -> tuple[float, float]:
+    """The search's time range as epoch seconds, 0 for an open end."""
+    now = current_time()
+    return (
+        resolve_relative_time(parsed.earliest_time, now) if parsed.earliest_time else 0.0,
+        resolve_relative_time(parsed.latest_time, now) if parsed.latest_time else 0.0,
+    )
 
 
 def _execute_query(parsed: SPLQuery) -> tuple[list[dict], list[dict], list[dict]]:
@@ -282,6 +383,11 @@ def _execute_query(parsed: SPLQuery) -> tuple[list[dict], list[dict], list[dict]
         ``(events, results, messages)`` — the matched events before the
         pipeline ran, the rows the pipeline produced, and any diagnostics.
     """
+    # An action whose device has answered is indexed before the search reads
+    # the index, whether or not its own API was asked since (ADR-009).
+    from application.settling import settle_due
+
+    settle_due()
     time_messages, usable = _time_term_messages(parsed)
     if not usable:
         # splunkd refuses the whole search rather than dropping the bound it
@@ -306,7 +412,11 @@ def _execute_query(parsed: SPLQuery) -> tuple[list[dict], list[dict], list[dict]
     else:
         events = _query_events(parsed)
 
-    results, pipeline_messages = execute_pipeline(events, parsed)
+    results, pipeline_messages = execute_pipeline(
+        events, parsed,
+        sources=StoreSources(parsed.earliest_time, parsed.latest_time),
+        time_window=_window(parsed),
+    )
     messages = time_messages + pipeline_messages
     if any(m["type"] == "FATAL" for m in pipeline_messages):
         # A search that could not run reports no events either, the way a
@@ -322,7 +432,8 @@ _TOP_SPECIALS = {"count": "count", "percent": "percent"}
 #: The commands that build a row rather than passing one along. After one of
 #: these the column order is theirs; without one it is alphabetical.
 _ORDERING_COMMANDS = frozenset({
-    "table", "fields", "stats", "timechart", "top", "rare",
+    "table", "fields", "stats", "timechart", "top", "rare", "chart", "tstats",
+    "inputlookup",
 })
 
 
@@ -356,14 +467,13 @@ def describe_fields(parsed: SPLQuery, results: list[dict]) -> list[dict]:
             # a plain search. Only a command that constructs the row fixes
             # the order it is written in.
             names = sorted(names)
-    by_fields = _last_group_by(parsed)
+    metadata = _column_metadata(parsed, names)
     created = set(parsed.evals)
 
     described: list[dict] = []
     for name in names:
-        entry: dict = {"name": name}
-        if name in by_fields:
-            entry["groupby_rank"] = str(by_fields.index(name))
+        entry: dict = {"name": name, **metadata.get(name, {})}
+        if "groupby_rank" in entry:
             if name in created:
                 # From a row that carries it, not from the first row: `names`
                 # is the union across every row, and indexing the first with
@@ -394,13 +504,64 @@ def _declared_columns(parsed: SPLQuery, present: list[str]) -> list[str]:
     return []
 
 
-def _last_group_by(parsed: SPLQuery) -> list[str]:
-    """The by-fields of the last grouping command, in the order given."""
-    for command in reversed(parsed.commands):
-        if command.name in ("stats", "timechart"):
-            _, by_fields = split_by(command.arg)
-            return ["_time"] if command.name == "timechart" and not by_fields else by_fields
-    return []
+#: The commands whose output columns splunkd describes: a group-by column
+#: by its rank, a chart's split column by what it holds.
+_GROUPING_COMMANDS = ("stats", "timechart", "tstats", "chart")
+
+
+def _column_metadata(parsed: SPLQuery, names: list[str]) -> dict[str, dict[str, str]]:
+    """What the last grouping command says about each column, by its name now.
+
+    ``stats`` and ``timechart`` rank their group-by columns; ``chart`` ranks
+    its row field and describes each split column (see
+    :func:`~utils.splunk.spl_data_cmds.chart_field_metadata`); ``tstats``
+    describes nothing, its group-by columns included. The description
+    follows a column through ``rename``, and a ``table`` afterwards drops it
+    all. Measured on splunkd 10.4.2: tstats by one field, two and a span;
+    chart with and without a split, with several statistics, OTHER and NULL;
+    each followed by rename, table, fields, eval, sort, where and head.
+    """
+    commands = parsed.commands
+    position = next(
+        (i for i in range(len(commands) - 1, -1, -1)
+         if commands[i].name in _GROUPING_COMMANDS), None,
+    )
+    if position is None:
+        return {}
+    renames: list[dict[str, str]] = []
+    for command in commands[position + 1:]:
+        if command.name == "table":
+            return {}
+        if command.name == "rename":
+            renames.append(_literal_renames(command.arg))
+
+    def original(name: str) -> str:
+        for mapping in reversed(renames):
+            name = {new: old for old, new in mapping.items()}.get(name, name)
+        return name
+
+    originals = {name: original(name) for name in names}
+    grouping = commands[position]
+    if grouping.name == "tstats":
+        return {}
+    if grouping.name == "chart":
+        meta = chart_field_metadata(grouping.arg, list(originals.values()))
+    else:
+        _, by_fields = split_by(re.sub(r"(?i)\bspan\s*=\s*\S+", " ", grouping.arg))
+        if grouping.name == "timechart" and not by_fields:
+            by_fields = ["_time"]
+        meta = {field: {"groupby_rank": str(rank)} for rank, field in enumerate(by_fields)}
+    return {name: meta[old] for name, old in originals.items() if old in meta}
+
+
+def _literal_renames(arg: str) -> dict[str, str]:
+    """The ``old AS new`` pairs of a ``rename`` that name a field outright."""
+    pairs: dict[str, str] = {}
+    for clause in arg.split(","):
+        match = re.match(r'\s*"?([^"]+?)"?\s+as\s+"?([^"]+?)"?\s*$', clause, re.I)
+        if match and "*" not in match.group(1):
+            pairs[match.group(1)] = match.group(2)
+    return pairs
 
 
 def _time_term_messages(parsed: SPLQuery) -> tuple[list[dict], bool]:
@@ -449,22 +610,34 @@ def _time_term_messages(parsed: SPLQuery) -> tuple[list[dict], bool]:
 
 def _query_events(parsed: SPLQuery) -> list[dict]:
     """Query events from the event store."""
-    all_events = splunk_event_repo.list_all()
+    earliest, latest = _window(parsed)
+    return _select_events(EventSelector(
+        index=parsed.index, sourcetype=parsed.sourcetype,
+        source=parsed.source, host=parsed.host,
+        earliest=earliest, latest=latest,
+    ))
 
-    # Time filtering
-    now = current_time()
-    earliest = resolve_relative_time(parsed.earliest_time, now) if parsed.earliest_time else 0.0
-    latest = resolve_relative_time(parsed.latest_time, now) if parsed.latest_time else 0.0
+
+def _select_events(parsed: EventSelector) -> list[dict]:
+    """The indexed events a selector chooses, newest first."""
+    all_events = splunk_event_repo.list_all()
+    earliest, latest = parsed.earliest, parsed.latest
+
+    # A search-clause field value matches regardless of case — `host=WEB01`
+    # finds `web01` (search command reference: CASE() is the opt-in to case
+    # sensitivity). These four were compared exactly and selected nothing.
+    def differs(selected: str, held: str) -> bool:
+        return bool(selected) and selected.lower() != (held or "").lower()
 
     filtered = []
     for event in all_events:
-        if parsed.index and event.index != parsed.index:
+        if differs(parsed.index, event.index):
             continue
-        if parsed.sourcetype and event.sourcetype != parsed.sourcetype:
+        if differs(parsed.sourcetype, event.sourcetype):
             continue
-        if parsed.source and event.source != parsed.source:
+        if differs(parsed.source, event.source):
             continue
-        if parsed.host and event.host != parsed.host:
+        if differs(parsed.host, event.host):
             continue
         if earliest and event.time < earliest:
             continue

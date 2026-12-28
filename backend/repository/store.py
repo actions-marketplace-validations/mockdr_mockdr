@@ -7,12 +7,19 @@ from __future__ import annotations
 
 import collections
 import threading
+import time
 from typing import Any
 
 #: Collections written per request, and the most records each keeps.
 #: Dicts are insertion-ordered, so eviction is oldest-first.
 CAPS: dict[str, int] = {
-    "splunk_events": 100_000,
+    # Every EDR write bridges into Splunk (ADR-009), and a bridged event holds
+    # its payload twice, as `_raw` and as flattened fields: about 9 kB each,
+    # measured over 600 events from SentinelOne connect/disconnect. At
+    # 100,000 that is ~900 MB — past the 512 MB of the free instance the demo
+    # runs on, reached by a few days of steady action traffic. 20,000 keeps
+    # the worst case near 180 MB and still holds 30 times the seeded backlog.
+    "splunk_events": 20_000,
     "splunk_notables": 20_000,
     "splunk_search_jobs": 5_000,
     "splunk_sessions": 5_000,
@@ -24,6 +31,18 @@ CAPS: dict[str, int] = {
     "mde_oauth_tokens": 5_000,
     "graph_oauth_tokens": 5_000,
     "sentinel_oauth_tokens": 5_000,
+    "es_tokens": 5_000,
+    "es_refresh_tokens": 5_000,
+    # One record per query or action a client starts, kept by the products
+    # for their own retention and by nothing here: a soak of 3,600 mixed
+    # requests added about 100 of each, linearly, for the life of the
+    # process. A Deep Visibility query carries its fifty generated events
+    # (~100 kB), so it is capped hardest; a query past the cap answers as
+    # one the console no longer has. None of the four documents a count.
+    "dv_queries": 200,
+    "xdr_xql_queries": 5_000,
+    "mde_machine_actions": 10_000,
+    "xdr_actions": 10_000,
 }
 
 
@@ -58,6 +77,8 @@ class InMemoryStore:
             "star_rules": {},      # STAR custom detection rules
             "remote_script_runs": {},  # remote script execution records
             "agent_uploads": {},   # keyed by activity_id; value is raw zip bytes
+            # connect/disconnect in flight, keyed by agent id (agents/network)
+            "agent_network_requests": {},
             # ── CrowdStrike Falcon collections ────────────────────────────────
             "cs_hosts": {},
             "cs_detections": {},
@@ -92,6 +113,8 @@ class InMemoryStore:
             "es_exception_items": {},
             "es_action_responses": {},
             "es_api_keys": {},
+            "es_tokens": {},           # keyed by access token string
+            "es_refresh_tokens": {},   # keyed by refresh token string
             # ── Microsoft Defender for Endpoint collections ────────────────
             "mde_oauth_clients": {},
             "mde_oauth_tokens": {},   # keyed by access token string
@@ -102,6 +125,7 @@ class InMemoryStore:
             "mde_investigations": {},
             "mde_software": {},
             "mde_vulnerabilities": {},
+            "mde_network_events": {},
             # ── Palo Alto Cortex XDR collections ────────────────────────────
             "xdr_incidents": {},
             "xdr_alerts": {},
@@ -123,6 +147,8 @@ class InMemoryStore:
             "splunk_notables": {},
             "splunk_hec_tokens": {},
             "splunk_kv_collections": {},
+            "splunk_lookup_definitions": {},
+            "splunk_lookup_files": {},
             "splunk_indexes": {},
             "splunk_users": {},
             "splunk_sessions": {},
@@ -209,6 +235,9 @@ class InMemoryStore:
         self._request_log_order: list[str] = []  # newest-first ordered IDs, max 500
         self._webhook_sink_order: list[str] = []  # newest-first ordered IDs, max 500
         self._on_mutate: Any = None  # Optional callback after mutations
+        #: When the data set was last seeded; what seed-relative values that
+        #: are computed rather than stored (process start times) date from.
+        self.seeded_at: float = time.time()
 
     # ── helpers ────────────────────────────────────────────────────────────────
 

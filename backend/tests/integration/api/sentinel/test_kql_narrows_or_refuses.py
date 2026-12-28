@@ -26,13 +26,18 @@ _WS = (
 )
 
 
-def _auth(client: TestClient) -> dict[str, str]:
+#: A token is for one resource: the Logs query API refuses an ARM token.
+LOG_ANALYTICS = "https://api.loganalytics.io/.default"
+ARM = "https://management.azure.com/.default"
+
+
+def _auth(client: TestClient, scope: str = LOG_ANALYTICS) -> dict[str, str]:
     resp = client.post(
         f"{SENTINEL_PREFIX}/oauth2/v2.0/token",
         data={"client_id": "sentinel-mock-client-id",
               "client_secret": "sentinel-mock-client-secret",
               "grant_type": "client_credentials",
-              "scope": "https://management.azure.com/.default"},
+              "scope": scope},
     )
     return {"Authorization": f"Bearer {resp.json()['access_token']}"}
 
@@ -47,7 +52,11 @@ def _rows(client: TestClient, kql: str) -> list[list[object]]:
 def _refusal(client: TestClient, kql: str) -> str:
     resp = client.post(QUERY, json={"query": kql}, headers=_auth(client))
     assert resp.status_code == 400, resp.text
-    return str(resp.json()["error"]["message"])
+    # The Logs query API puts the reason in `innererror`; the top-level
+    # message is the generic "The request had some invalid properties".
+    error = resp.json()["error"]
+    assert error["code"] == "BadArgumentError"
+    return str(error["innererror"]["message"])
 
 
 class TestEveryShippedRuleRuns:
@@ -57,7 +66,7 @@ class TestEveryShippedRuleRuns:
         self, client: TestClient,
     ) -> None:
         rules = client.get(f"{SENTINEL_PREFIX}{_WS}/alertRules",
-                           headers=_auth(client)).json()["value"]
+                           headers=_auth(client, ARM)).json()["value"]
         queries = [
             (r["name"], (r.get("properties") or {}).get("query"))
             for r in rules

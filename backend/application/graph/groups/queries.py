@@ -6,12 +6,15 @@ from repository.graph.user_repo import graph_user_repo
 from repository.store import store
 from utils.graph_odata import (
     apply_graph_filter,
+    apply_odata_count,
     apply_odata_orderby,
     apply_odata_search,
     apply_odata_select,
+    require_advanced_query,
     select_fields,
 )
-from utils.graph_response import build_graph_list_response
+from utils.graph_response import build_graph_list_response, graph_page
+from utils.odata_paging import SKIPTOKEN, page_link
 from utils.serde import record_dict
 
 
@@ -22,6 +25,8 @@ def list_groups(
     orderby: str | None = None,
     select: str | None = None,
     search: str | None = None,
+    count_param: bool | str | None = None,
+    consistency_level: str | None = None,
 ) -> dict:
     """Return groups with OData query support.
 
@@ -32,10 +37,17 @@ def list_groups(
         orderby:    OData ``$orderby`` expression.
         select:     Comma-separated field list (``$select``).
         search:     OData ``$search`` expression.
+        count_param:       Value of ``$count``, which group-list documents and
+                           the route did not take.
+        consistency_level: Value of the ``ConsistencyLevel`` header.
 
     Returns:
         OData list response dict.
     """
+    require_advanced_query(
+        filter_str=filter_str, orderby=orderby, search=search,
+        count_param=count_param, consistency_level=consistency_level,
+    )
     records = [record_dict(g) for g in graph_group_repo.list_all()]
 
     if filter_str:
@@ -46,19 +58,20 @@ def list_groups(
         )
 
     records = apply_odata_orderby(records, orderby)
+    count = apply_odata_count(records, count_param, consistency_level)
     total = len(records)
     page = records[skip : skip + top]
     page = apply_odata_select(page, select)
 
-    next_link = (
-        f"https://graph.microsoft.com/v1.0/groups?$skip={skip + top}"
-        if skip + top < total
-        else None
+    next_link = page_link(
+        skip + top, total,
+        fallback="https://graph.microsoft.com/v1.0/groups", cursor=SKIPTOKEN,
     )
     return build_graph_list_response(
         value=page,
         context="https://graph.microsoft.com/v1.0/$metadata#groups",
         next_link=next_link,
+        count=count,
     )
 
 
@@ -78,13 +91,15 @@ def get_group(group_id: str, select: str | None = None) -> dict | None:
     return select_fields(record_dict(group), select)
 
 
-def get_group_members(group_id: str) -> dict:
+def get_group_members(group_id: str, top: int = 100, skip: int = 0) -> dict:
     """Return members of a group.
 
     Reads from the ``graph_group_members`` collection.
 
     Args:
         group_id: The group's ``id``.
+        top:  ``$top`` -- how many to return.
+        skip: ``$skip`` -- how many to pass over first.
 
     Returns:
         OData list response containing member dicts.
@@ -103,7 +118,10 @@ def get_group_members(group_id: str) -> dict:
         else:
             members.append({"@odata.type": "#microsoft.graph.directoryObject", **member})
 
+    page, next_link = graph_page(
+        members, top, skip, resource=f"groups/{group_id}/members", cursor=SKIPTOKEN)
     return build_graph_list_response(
-        value=members,
+        value=page,
         context=f"https://graph.microsoft.com/v1.0/$metadata#groups('{group_id}')/members",
+        next_link=next_link,
     )

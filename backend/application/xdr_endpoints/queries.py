@@ -1,11 +1,26 @@
 """Cortex XDR Endpoint query handlers (read-only)."""
 from __future__ import annotations
 
+import time
+
+from application import bridge, settling
+from domain.xdr_endpoint import (
+    AGENT_ISOLATED,
+    AGENT_PENDING_ISOLATION,
+    AGENT_PENDING_ISOLATION_CANCELLATION,
+    AGENT_UNISOLATED,
+)
 from repository.xdr_endpoint_repo import xdr_endpoint_repo
 from utils.nested import get_nested
 from utils.serde import record_dict
 from utils.xdr_filters import apply_xdr_filters, apply_xdr_sort
-from utils.xdr_response import build_xdr_list_reply, build_xdr_reply, serialise_endpoint
+from utils.xdr_response import (
+    XDR_MAX_PAGE,
+    build_xdr_list_reply,
+    build_xdr_reply,
+    page_bounds,
+    serialise_endpoint,
+)
 
 #: The filter fields Cortex publishes for the endpoints routes, mapped onto
 #: the record keys that answer them. Cortex's own client builds exactly these
@@ -31,6 +46,75 @@ _ENDPOINT_FILTER_FIELDS: dict[str, str] = {
 }
 
 
+#: What a pending isolation state settles into once the agent acknowledges.
+#: The endpoint flipped at once before, and spelled its state `isolated` —
+#: so a playbook that isolates and polls `is_isolated` for `AGENT_ISOLATED`
+#: (XSOAR CortexXDRIR, `xdr-endpoint-isolate`) never saw it arrive, and the
+#: pending branches CoreIRApiModule has for both directions never ran.
+_SETTLES_INTO = {
+    AGENT_PENDING_ISOLATION: AGENT_ISOLATED,
+    AGENT_PENDING_ISOLATION_CANCELLATION: AGENT_UNISOLATED,
+}
+
+#: The `isolate` filter takes the lower-case words (CoreIRApiModule sends
+#: `{"field": "isolate", "operator": "in", "value": ["isolated"]}`), while
+#: the endpoint serves the `AGENT_*` state.
+_ISOLATE_FILTER_VALUES = {"isolated": AGENT_ISOLATED, "unisolated": AGENT_UNISOLATED}
+
+
+def settle_isolation(endpoint: object, *, now: bool = False) -> object:
+    """Move an endpoint out of a pending isolation state once its agent has answered.
+
+    Args:
+        endpoint: The endpoint record.
+        now:      Settle regardless of the wait — the isolation action was
+                  reported complete, so the endpoint must agree.
+
+    Returns:
+        The endpoint, settled or not.
+    """
+    settled = _SETTLES_INTO.get(str(getattr(endpoint, "is_isolated", "")))
+    if settled is None:
+        return endpoint
+    requested = getattr(endpoint, "isolation_requested_at", None) or 0
+    if not now and not settling.has_answered(time.time() - requested / 1000):
+        return endpoint
+    endpoint.is_isolated = settled  # type: ignore[attr-defined]
+    endpoint.isolation_requested_at = None  # type: ignore[attr-defined]
+    if settled == AGENT_UNISOLATED:
+        endpoint.isolated_date = None  # type: ignore[attr-defined]
+    xdr_endpoint_repo.save(endpoint)  # type: ignore[arg-type]
+    # The agent answered about a second after it was asked, whoever noticed
+    # and whenever: the SIEM gets the change dated then.
+    answered = requested / 1000 + settling.SETTLE_SECONDS if requested else None
+    bridge.xdr_endpoint_changed(
+        endpoint, at=min(answered, time.time()) if answered else None,
+    )
+    return endpoint
+
+
+def settle_due() -> int:
+    """Settle every endpoint whose agent has answered; how many settled."""
+    return settling.settle_each(
+        xdr_endpoint_repo.list_all(), "is_isolated", _SETTLES_INTO, settle_isolation,
+    )
+
+
+def _translated_filters(filters: object) -> object:
+    """The request's filters, with `isolate` values spelled as the record holds them."""
+    if not isinstance(filters, list):
+        return filters
+    out = []
+    for entry in filters:
+        if isinstance(entry, dict) and entry.get("field") == "isolate":
+            value = entry.get("value")
+            values = value if isinstance(value, list) else [value]
+            mapped = [_ISOLATE_FILTER_VALUES.get(str(v).lower(), v) for v in values]
+            entry = {**entry, "value": mapped if isinstance(value, list) else mapped[0]}
+        out.append(entry)
+    return out
+
+
 def select_endpoints(request_data: dict) -> list:
     """The endpoints a request's ``filters`` block selects.
 
@@ -48,7 +132,8 @@ def select_endpoints(request_data: dict) -> list:
         XdrFilterError: On an unsupported filter field or operator.
     """
     matched = apply_xdr_filters(
-        xdr_endpoint_repo.list_all(), request_data.get("filters"),
+        [settle_isolation(e) for e in xdr_endpoint_repo.list_all()],
+        _translated_filters(request_data.get("filters")),  # type: ignore[arg-type]
         _ENDPOINT_FILTER_FIELDS,
     )
     # `endpoint_id_list` is also accepted beside `filters`, which is how the
@@ -71,8 +156,7 @@ def get_endpoints(request_data: dict) -> dict:
     matched = apply_xdr_sort(select_endpoints(request_data), request_data.get("sort"))
 
     total = len(matched)
-    search_from = request_data.get("search_from", 0)
-    search_to = request_data.get("search_to", search_from + 100)
+    search_from, search_to = page_bounds(request_data, XDR_MAX_PAGE)
     page = [serialise_endpoint(record_dict(r)) for r in matched[search_from:search_to]]
 
     return build_xdr_list_reply(page, total_count=total, key="endpoints")

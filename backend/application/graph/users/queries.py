@@ -9,9 +9,11 @@ from utils.graph_odata import (
     apply_odata_orderby,
     apply_odata_search,
     apply_odata_select,
+    require_advanced_query,
     select_fields,
 )
 from utils.graph_response import build_graph_list_response
+from utils.odata_paging import SKIPTOKEN, page_link
 from utils.serde import record_dict
 
 
@@ -40,6 +42,10 @@ def list_users(
     Returns:
         OData list response dict.
     """
+    require_advanced_query(
+        filter_str=filter_str, orderby=orderby, search=search,
+        count_param=count_param, consistency_level=consistency_level,
+    )
     records = [record_dict(u) for u in graph_user_repo.list_all()]
 
     if filter_str:
@@ -54,10 +60,9 @@ def list_users(
     total = len(records)
     page = records[skip : skip + top]
     page = apply_odata_select(page, select)
-    next_link = (
-        f"https://graph.microsoft.com/v1.0/users?$skip={skip + top}"
-        if skip + top < total
-        else None
+    next_link = page_link(
+        skip + top, total,
+        fallback="https://graph.microsoft.com/v1.0/users", cursor=SKIPTOKEN,
     )
     return build_graph_list_response(
         value=page,
@@ -99,7 +104,7 @@ def get_user_member_of(
         user_id:    The user's ``id``.
         filter_str: OData ``$filter`` expression.
         top:        Page size (``$top``).
-        skip:       Number of records to skip (``$skip``).
+        skip:       Where the page starts (decoded ``$skiptoken``).
         select:     OData ``$select`` expression.
 
     Returns:
@@ -121,9 +126,16 @@ def get_user_member_of(
         # membership list, or paging one, got the whole list back.
         memberships = apply_graph_filter(memberships, filter_str)
     page = apply_odata_select(memberships[skip : skip + top], select)
+    # It paged and never said so: a member of more groups than one page holds
+    # had no @odata.nextLink to reach the rest by.
     return build_graph_list_response(
         value=page,
         context="https://graph.microsoft.com/v1.0/$metadata#directoryObjects",
+        next_link=page_link(
+            skip + top, len(memberships),
+            fallback=f"https://graph.microsoft.com/v1.0/users/{user_id}/memberOf",
+            cursor=SKIPTOKEN,
+        ),
     )
 
 

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+from application import settling
 from repository.mde_machine_action_repo import mde_machine_action_repo
-from utils.dt import utc_now
 from utils.mde_fixtures import complete_mde
 from utils.mde_odata import apply_odata_filter, apply_odata_orderby
-from utils.mde_response import build_mde_list_response
+from utils.mde_response import build_mde_list_response, mde_context
 from utils.mde_serde import to_mde_resource
+from utils.odata_paging import page_link
 from utils.serde import record_dict
 
 
@@ -18,38 +19,47 @@ def _resource(record: dict) -> dict:
     return complete_mde(to_mde_resource(record, "actionId"), "machineaction")
 
 
-def _auto_promote(action_dict: dict) -> dict:
-    """Auto-promote Pending actions to Succeeded after 1 second.
+#: The state an action is in until Defender has carried it out.
+_PENDING = "Pending"
 
-    MDE actions are async; this simulates completion for test tooling.
+
+def settled(action: object) -> object:
+    """Complete a Pending action once Defender has had time to carry it out.
+
+    MDE actions are async; this simulates completion for test tooling. The
+    action completes about a second after it was created whether or not
+    anyone reads it, so ``lastUpdateDateTimeUtc`` says *then*: stamped at
+    the read that noticed, an action left unread for a day reported a day's
+    run time, and its completion moved with whoever looked first.
 
     Args:
-        action_dict: Machine action dict to potentially promote.
+        action: The stored machine action.
 
     Returns:
-        The action dict, possibly with status updated to ``"Succeeded"``.
+        The action, ``Succeeded`` if its time has come.
     """
-    if action_dict.get("status") != "Pending":
-        return action_dict
-    created = action_dict.get("creationDateTimeUtc", "")
-    if not created:
-        return action_dict
+    if getattr(action, "status", None) != _PENDING:
+        return action
+    created = getattr(action, "creationDateTimeUtc", "") or ""
     try:
         created_dt = datetime.strptime(created, "%Y-%m-%dT%H:%M:%S.%fZ").replace(
             tzinfo=UTC,
         )
-        if (datetime.now(UTC) - created_dt).total_seconds() > 1.0:
-            action_dict["status"] = "Succeeded"
-            action_dict["lastUpdateDateTimeUtc"] = utc_now()
-            # Persist the promotion
-            stored = mde_machine_action_repo.get(action_dict["actionId"])
-            if stored:
-                stored.status = "Succeeded"
-                stored.lastUpdateDateTimeUtc = action_dict["lastUpdateDateTimeUtc"]
-                mde_machine_action_repo.save(stored)
     except (ValueError, TypeError):
-        pass
-    return action_dict
+        return action
+    if not settling.has_answered((datetime.now(UTC) - created_dt).total_seconds()):
+        return action
+    action.status = "Succeeded"  # type: ignore[attr-defined]
+    action.lastUpdateDateTimeUtc = settling.answered_at(created)  # type: ignore[attr-defined]
+    mde_machine_action_repo.save(action)  # type: ignore[arg-type]
+    return action
+
+
+def settle_due() -> int:
+    """Complete every pending action Defender would have finished; how many."""
+    return settling.settle_each(
+        mde_machine_action_repo.list_all(), "status", {_PENDING}, settled,
+    )
 
 
 def list_machine_actions(
@@ -72,19 +82,18 @@ def list_machine_actions(
     Returns:
         OData list response with paginated machine action records.
     """
-    records = [_resource(_auto_promote(record_dict(a))) for a in mde_machine_action_repo.list_all()]
+    records = [_resource(record_dict(settled(a))) for a in mde_machine_action_repo.list_all()]
     if filter_str:
         records = apply_odata_filter(records, filter_str)
     records = apply_odata_orderby(records, orderby)
     total = len(records)
     page = records[skip : skip + top]
-    next_link = None
-    if skip + top < total:
-        next_link = (
-            f"https://api.securitycenter.microsoft.com/api/machineactions"
-            f"?$top={top}&$skip={skip + top}"
-        )
-    return build_mde_list_response(page, next_link=next_link)
+    next_link = page_link(
+        skip + top, total,
+        fallback=f"https://api.security.microsoft.com/api/machineactions?$top={top}",
+    )
+    return build_mde_list_response(page, context=mde_context("MachineActions"),
+                                   next_link=next_link)
 
 
 def get_machine_action(action_id: str) -> dict | None:
@@ -99,7 +108,7 @@ def get_machine_action(action_id: str) -> dict | None:
     action = mde_machine_action_repo.get(action_id)
     if not action:
         return None
-    return _resource(_auto_promote(record_dict(action)))
+    return _resource(record_dict(settled(action)))
 
 
 def get_package_uri(action_id: str) -> dict | None:

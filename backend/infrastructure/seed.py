@@ -6,10 +6,13 @@ this module is responsible only for ordering, wiring, and deterministic RNG
 initialisation.
 """
 import random
+import time
 
 from faker import Faker
 
+from application.dev._scenario_rng import reset_scenario_runs
 from application.playbook._registry import reset_registry
+from application.playbook.executor import stop as stop_playbook
 from infrastructure.seeders.account import seed_account
 from infrastructure.seeders.activities import seed_activities
 from infrastructure.seeders.agents import seed_agents
@@ -33,6 +36,34 @@ from infrastructure.seeders.es_exception_lists import seed_es_exception_lists
 from infrastructure.seeders.es_rules import seed_es_rules
 from infrastructure.seeders.exclusions import seed_exclusions
 from infrastructure.seeders.firewall import seed_firewall_rules
+from infrastructure.seeders.graph.graph_administrative_units import seed_graph_administrative_units
+from infrastructure.seeders.graph.graph_app_management import seed_graph_app_management
+from infrastructure.seeders.graph.graph_applications import seed_graph_applications
+from infrastructure.seeders.graph.graph_audit_logs import seed_graph_audit_logs
+from infrastructure.seeders.graph.graph_autopilot import seed_graph_autopilot
+from infrastructure.seeders.graph.graph_compliance import seed_graph_compliance
+from infrastructure.seeders.graph.graph_conditional_access import seed_graph_conditional_access
+from infrastructure.seeders.graph.graph_defender_office import seed_graph_defender_office
+from infrastructure.seeders.graph.graph_detected_apps import seed_graph_detected_apps
+from infrastructure.seeders.graph.graph_directory_roles import seed_graph_directory_roles
+from infrastructure.seeders.graph.graph_files import seed_graph_files
+from infrastructure.seeders.graph.graph_groups import seed_graph_groups
+from infrastructure.seeders.graph.graph_identity_protection import seed_graph_identity_protection
+from infrastructure.seeders.graph.graph_mail import seed_graph_mail
+from infrastructure.seeders.graph.graph_mail_rules import seed_graph_mail_rules
+from infrastructure.seeders.graph.graph_managed_devices import seed_graph_managed_devices
+from infrastructure.seeders.graph.graph_named_locations import seed_graph_named_locations
+from infrastructure.seeders.graph.graph_oauth import seed_graph_oauth_clients
+from infrastructure.seeders.graph.graph_organization import seed_graph_organization
+from infrastructure.seeders.graph.graph_security import seed_graph_security
+from infrastructure.seeders.graph.graph_service_health import seed_graph_service_health
+from infrastructure.seeders.graph.graph_service_principals import seed_graph_service_principals
+from infrastructure.seeders.graph.graph_sign_in_logs import seed_graph_sign_in_logs
+from infrastructure.seeders.graph.graph_subscribed_skus import seed_graph_subscribed_skus
+from infrastructure.seeders.graph.graph_teams import seed_graph_teams
+from infrastructure.seeders.graph.graph_update_rings import seed_graph_update_rings
+from infrastructure.seeders.graph.graph_user_auth import seed_graph_user_auth
+from infrastructure.seeders.graph.graph_users import seed_graph_users
 from infrastructure.seeders.groups import seed_groups
 from infrastructure.seeders.installed_apps import seed_installed_apps
 from infrastructure.seeders.ioc import seed_iocs
@@ -41,37 +72,10 @@ from infrastructure.seeders.mde_indicators import seed_mde_indicators
 from infrastructure.seeders.mde_investigations import seed_mde_investigations
 from infrastructure.seeders.mde_machine_actions import seed_mde_machine_actions
 from infrastructure.seeders.mde_machines import seed_mde_machines
+from infrastructure.seeders.mde_network_events import seed_mde_network_events
 from infrastructure.seeders.mde_oauth import seed_mde_oauth_clients
 from infrastructure.seeders.mde_software import seed_mde_software
 from infrastructure.seeders.mde_vulnerabilities import seed_mde_vulnerabilities
-from infrastructure.seeders.graph.graph_administrative_units import seed_graph_administrative_units
-from infrastructure.seeders.graph.graph_applications import seed_graph_applications
-from infrastructure.seeders.graph.graph_conditional_access import seed_graph_conditional_access
-from infrastructure.seeders.graph.graph_app_management import seed_graph_app_management
-from infrastructure.seeders.graph.graph_audit_logs import seed_graph_audit_logs
-from infrastructure.seeders.graph.graph_autopilot import seed_graph_autopilot
-from infrastructure.seeders.graph.graph_compliance import seed_graph_compliance
-from infrastructure.seeders.graph.graph_detected_apps import seed_graph_detected_apps
-from infrastructure.seeders.graph.graph_groups import seed_graph_groups
-from infrastructure.seeders.graph.graph_identity_protection import seed_graph_identity_protection
-from infrastructure.seeders.graph.graph_directory_roles import seed_graph_directory_roles
-from infrastructure.seeders.graph.graph_mail_rules import seed_graph_mail_rules
-from infrastructure.seeders.graph.graph_managed_devices import seed_graph_managed_devices
-from infrastructure.seeders.graph.graph_named_locations import seed_graph_named_locations
-from infrastructure.seeders.graph.graph_sign_in_logs import seed_graph_sign_in_logs
-from infrastructure.seeders.graph.graph_update_rings import seed_graph_update_rings
-from infrastructure.seeders.graph.graph_subscribed_skus import seed_graph_subscribed_skus
-from infrastructure.seeders.graph.graph_oauth import seed_graph_oauth_clients
-from infrastructure.seeders.graph.graph_organization import seed_graph_organization
-from infrastructure.seeders.graph.graph_service_principals import seed_graph_service_principals
-from infrastructure.seeders.graph.graph_user_auth import seed_graph_user_auth
-from infrastructure.seeders.graph.graph_defender_office import seed_graph_defender_office
-from infrastructure.seeders.graph.graph_security import seed_graph_security
-from infrastructure.seeders.graph.graph_service_health import seed_graph_service_health
-from infrastructure.seeders.graph.graph_users import seed_graph_users
-from infrastructure.seeders.graph.graph_mail import seed_graph_mail
-from infrastructure.seeders.graph.graph_files import seed_graph_files
-from infrastructure.seeders.graph.graph_teams import seed_graph_teams
 from infrastructure.seeders.sentinel.incident_seeder import seed_sentinel_incidents
 from infrastructure.seeders.sentinel.sentinel_seeder import seed_sentinel_infrastructure
 from infrastructure.seeders.sites import resync_site_licences, seed_sites
@@ -94,7 +98,6 @@ from infrastructure.seeders.xdr_scripts import seed_xdr_scripts
 from repository.store import store
 from utils import id_gen
 
-
 #: What every draw in this install comes from. A test sweeps the seeders
 #: over other values of it, because an invariant that holds for one draw is
 #: not an invariant: a rule created today and updated eleven hours earlier
@@ -109,6 +112,13 @@ def generate_all() -> None:
     in dependency order.  The RNG is re-seeded at entry so repeated calls
     always produce the same data set.
     """
+    # A playbook started before this call holds objects from the store about
+    # to be cleared and has steps up to 20 s out; left running it saved them
+    # into the fresh seed. Stopped here rather than in `/_dev/reset` alone
+    # because every re-seed — the reset, the test suite's per-test seed —
+    # replaces the store a playbook would write into.
+    stop_playbook()
+
     random.seed(SEED)
     fake = Faker()
     Faker.seed(SEED)
@@ -117,7 +127,10 @@ def generate_all() -> None:
     id_gen.reseed(SEED)
 
     store.clear_all()
+    store.seeded_at = time.time()
     reset_registry()
+    # The first run of a scenario after a re-seed picks the same targets.
+    reset_scenario_runs()
 
     account_id, account_name = seed_account(fake)
     user_ids = seed_users(fake, account_id, account_name)
@@ -165,6 +178,7 @@ def generate_all() -> None:
     seed_mde_investigations(fake, mde_machine_ids, mde_alert_ids)
     seed_mde_software(fake, mde_machine_ids)
     seed_mde_vulnerabilities(fake)
+    seed_mde_network_events()
 
     # ── Elastic Security seeders ─────────────────────────────────────────────
     seed_es_api_keys()

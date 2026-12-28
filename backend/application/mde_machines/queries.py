@@ -7,9 +7,28 @@ from repository.mde_machine_repo import mde_machine_repo
 from repository.mde_vulnerability_repo import mde_vulnerability_repo
 from utils.mde_fixtures import complete_mde
 from utils.mde_odata import apply_odata_filter, apply_odata_orderby, apply_odata_select
-from utils.mde_response import build_mde_list_response
+from utils.mde_response import build_mde_list_response, mde_context
 from utils.mde_serde import to_mde_resource
+from utils.odata_paging import page_link
 from utils.serde import record_dict
+
+#: Fields the store keeps that the docs' machine does not declare. The OS
+#: release is the interesting one: the docs give a machine `version` and no
+#: `osVersion`, and the one recorded example carries `version` empty. Sending
+#: our value under a name Defender never uses -- while the name it does use
+#: sits blank -- is how a client ends up reading nothing off a machine that
+#: plainly knows its own OS. So the value moves into the declared field.
+_UNDECLARED = ("groupName", "loggedOnUsers", "agentVersion")
+
+
+def _declared_only(record: dict) -> dict:
+    """Drop what the docs do not declare, and put the OS release in `version`."""
+    os_release = record.pop("osVersion", "")
+    for key in _UNDECLARED:
+        record.pop(key, None)
+    if os_release:
+        record["version"] = os_release
+    return record
 
 
 def _renamed(record: dict) -> dict:
@@ -18,17 +37,13 @@ def _renamed(record: dict) -> dict:
     Completion is what a page costs; running it over the whole collection to
     return `$top` rows is work thrown away.
     """
-    for key in ("groupName", "loggedOnUsers", "agentVersion"):
-        record.pop(key, None)
-    return to_mde_resource(record, "machineId")
+    return to_mde_resource(_declared_only(record), "machineId")
 
 
 def resource(record: dict) -> dict:
     """Render a stored record as the API resource, keyed by ``id``."""
-    # The docs' machine has none of these; loggedOnUsers has its own route.
-    for key in ("groupName", "loggedOnUsers", "agentVersion"):
-        record.pop(key, None)
-    return complete_mde(to_mde_resource(record, "machineId"), "machine")
+    # loggedOnUsers has its own route.
+    return complete_mde(to_mde_resource(_declared_only(record), "machineId"), "machine")
 
 
 def list_machines(
@@ -59,13 +74,13 @@ def list_machines(
     total = len(records)
     page = [complete_mde(r, "machine") for r in records[skip : skip + top]]
     page = apply_odata_select(page, select)
-    next_link = None
-    if skip + top < total:
-        next_link = (
-            f"https://api.securitycenter.microsoft.com/api/machines?$top={top}&$skip={skip + top}"
-        )
+    next_link = page_link(
+        skip + top, total,
+        fallback=f"https://api.security.microsoft.com/api/machines?$top={top}",
+    )
     return build_mde_list_response(
         page,
+        context=mde_context("Machines"),
         next_link=next_link,
         count=total if count else None,
     )
@@ -116,6 +131,7 @@ def get_machine_alerts(machine_id: str) -> dict | None:
     alerts = mde_alert_repo.get_by_machine_id(machine_id)
     return build_mde_list_response(
         [to_mde_resource(record_dict(a), "alertId") for a in alerts],
+        context=mde_context("Alerts"),
     )
 
 
@@ -154,7 +170,9 @@ def _app_to_mde_software(app: dict) -> dict:
     }
 
 
-def get_machine_software(machine_id: str) -> dict | None:
+def get_machine_software(
+    machine_id: str, top: int = 50, skip: int = 0,
+) -> dict | None:
     """Get software installed on a specific machine.
 
     Uses the canonical ``installed_apps`` store via the ``edr_id_map``
@@ -163,6 +181,8 @@ def get_machine_software(machine_id: str) -> dict | None:
 
     Args:
         machine_id: The GUID of the machine.
+        top:        ``$top`` -- how many to return.
+        skip:       ``$skip`` -- how many to pass over first.
 
     Returns:
         OData list response with software records, or None if machine not found.
@@ -173,7 +193,7 @@ def get_machine_software(machine_id: str) -> dict | None:
 
     agent_id = _get_agent_id_for_machine(machine_id)
     if not agent_id:
-        return build_mde_list_response([])
+        return build_mde_list_response([], context=mde_context("Software"))
 
     from repository.store import store
 
@@ -181,7 +201,12 @@ def get_machine_software(machine_id: str) -> dict | None:
     machine_apps = [a for a in all_apps if a.get("agentId") == agent_id]
 
     software = [_app_to_mde_software(app) for app in machine_apps]
-    return build_mde_list_response(software)
+    next_link = page_link(
+        skip + top, len(software),
+        fallback=f"https://api.security.microsoft.com/api/machines/{machine_id}/software?$top={top}",
+    )
+    return build_mde_list_response(software[skip : skip + top],
+                                   context=mde_context("Software"), next_link=next_link)
 
 
 def get_software_inventory_export() -> dict:
@@ -277,7 +302,15 @@ def get_machine_vulnerabilities(machine_id: str) -> dict | None:
     associated = (
         [v for i, v in enumerate(all_vulns) if i % len(machines) == machine_idx] if machines else []
     )
-    return build_mde_list_response([complete_mde(dict(v), "vulnerability") for v in associated])
+    # The same renderer the collection itself uses. Rendering these by hand
+    # skipped the `vulnerabilityId` -> `id` rename, so every vulnerability a
+    # machine reported answered `id: ""` -- the identical defect that was
+    # fixed for `/api/vulnerabilities` and missed here, where nothing looked.
+    from application.mde_vulnerabilities.queries import (  # noqa: PLC0415
+        _with_exposed_count,
+    )
+
+    return build_mde_list_response([_with_exposed_count(dict(v)) for v in associated])
 
 
 def get_machine_recommendations(machine_id: str) -> dict | None:

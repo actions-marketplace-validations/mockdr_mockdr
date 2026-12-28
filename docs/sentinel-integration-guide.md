@@ -31,6 +31,25 @@ The tenant segment takes the mock tenant's GUID
 [Graph integration guide](graph-integration-guide.md) for the validation rules
 and `MOCKDR_STRICT_TENANT`.
 
+The secret goes in the form body (`client_secret_post`) or in an
+`Authorization: Basic` header (`client_secret_basic`), and the refusals are
+Entra's, as on `/graph` and `/mde`: an unknown client ID is `400
+unauthorized_client` (AADSTS700016), a wrong secret `401 invalid_client`
+(AADSTS7000215). Unlike those two mounts, any scope is issued for: the token
+remembers the resource its scope named, and each API refuses a token for
+another (see below).
+
+The token is a signed v1.0 JWT, as on `/graph` and `/mde`: `aud` is the
+resource the scope named (`https://management.azure.com/` or
+`https://api.loganalytics.io`), `iss` is `https://sts.windows.net/{tid}/`,
+`exp` is issue time plus `expires_in`, and `appid`, `oid`, `sub`, `tid`,
+`idtyp` `"app"` and `ver` `"1.0"` are there. It carries no `roles`: ARM and Log
+Analytics authorize an application by Azure RBAC role assignment. The key it is
+signed with is served at the discovery document's `jwks_uri`
+(`/sentinel/{tenant}/discovery/v2.0/keys`) and lives as long as the process;
+the claims, the key and what still decides acceptance are in the
+[Graph integration guide](graph-integration-guide.md#the-access-token).
+
 ## api-version
 
 Every management-plane request needs `?api-version=`, as Azure Resource Manager
@@ -48,6 +67,45 @@ and takes no api-version.
 | Subscription ID | `00000000-0000-0000-0000-000000000000` |
 | Resource Group | `mockdr-rg` |
 | Workspace | `mockdr-workspace` |
+
+## Azure SDKs (azure-mgmt-securityinsight, azure-monitor-query)
+
+The mount is an Entra authority: `/sentinel/{tenant}/v2.0/.well-known/openid-configuration`
+is served, so azure-identity's `ClientSecretCredential` works against it. The
+Azure SDKs require **https** — azure-identity refuses an http authority and
+azure-core will not send a bearer token over http — so run the mock with TLS
+(README, "TLS, which the Azure SDKs insist on") and trust its certificate
+(`REQUESTS_CA_BUNDLE`).
+
+```python
+from datetime import timedelta
+from azure.identity import ClientSecretCredential
+from azure.mgmt.securityinsight import SecurityInsights
+from azure.monitor.query import LogsQueryClient
+
+MOCK = "https://127.0.0.1:8001/sentinel"
+cred = ClientSecretCredential(
+    "a1b2c3d4-e5f6-7890-abcd-ef1234567890", "sentinel-mock-client-id",
+    "sentinel-mock-client-secret", authority=MOCK, disable_instance_discovery=True)
+
+si = SecurityInsights(cred, "00000000-0000-0000-0000-000000000000", base_url=MOCK,
+                      credential_scopes=["https://management.azure.com/.default"])
+for page in si.incidents.list("mockdr-rg", "mockdr-workspace", top=50).by_page():
+    ...
+
+logs = LogsQueryClient(cred, endpoint=MOCK, audience="https://api.loganalytics.io")
+logs.query_workspace("mockdr-workspace", "SecurityIncident | take 5",
+                     timespan=timedelta(days=1))
+```
+
+- `credential_scopes` and `audience` keep the token's scope the real
+  resource's; the defaults would derive it from the mock's URL, and the token
+  endpoint refuses that scope (`invalid_scope`).
+- Give `LogsQueryClient` the mount, **not** `.../sentinel/v1`: azure-monitor-query
+  treats an endpoint ending in `/v1` as "host plus API version" and drops
+  the whole path, `/sentinel` included.
+- `timespan` is applied, as Log Analytics applies it, on top of the query's
+  own time filters.
 
 ## XSOAR Azure Sentinel Configuration
 
@@ -98,21 +156,40 @@ orders custom logs by.
 
 ### Get OAuth2 Token
 ```bash
-curl -X POST http://localhost:8001/sentinel/oauth2/v2.0/token \
-  -d "client_id=sentinel-mock-client-id&client_secret=sentinel-mock-client-secret&grant_type=client_credentials"
+TOKEN=$(curl -s -X POST http://localhost:8001/sentinel/oauth2/v2.0/token \
+  -d "client_id=sentinel-mock-client-id&client_secret=sentinel-mock-client-secret&grant_type=client_credentials" \
+  --data-urlencode "scope=https://management.azure.com/.default" \
+  | jq -r .access_token)
 ```
 
+A token is for the resource its `scope` names, and each API takes only its
+own, as Azure does: the ARM routes want
+`https://management.azure.com/.default` (or `https://management.core.windows.net/.default`),
+the Log Analytics query wants `https://api.loganalytics.io/.default`. A token
+for the other one is refused with `InvalidAuthenticationTokenAudience` — 401
+from ARM, 403 from the query API.
+
 ### List Incidents
+With the management token from above:
+
+<!-- doc-examples: continue -->
 ```bash
 curl http://localhost:8001/sentinel/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/mockdr-rg/providers/Microsoft.OperationalInsights/workspaces/mockdr-workspace/providers/Microsoft.SecurityInsights/incidents \
-  -H "Authorization: Bearer <token>" \
-  -G -d '$top=10'
+  -H "Authorization: Bearer $TOKEN" \
+  -G -d 'api-version=2024-03-01' -d '$top=10'
 ```
 
 ### Run KQL Query
+The query endpoint takes a token for Log Analytics, not the management one:
+
 ```bash
+LA_TOKEN=$(curl -s -X POST http://localhost:8001/sentinel/oauth2/v2.0/token \
+  -d "client_id=sentinel-mock-client-id&client_secret=sentinel-mock-client-secret&grant_type=client_credentials" \
+  --data-urlencode "scope=https://api.loganalytics.io/.default" \
+  | jq -r .access_token)
+
 curl -X POST http://localhost:8001/sentinel/v1/workspaces/mockdr-workspace/query \
-  -H "Authorization: Bearer <token>" \
+  -H "Authorization: Bearer $LA_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"query": "SecurityIncident | take 5"}'
 ```

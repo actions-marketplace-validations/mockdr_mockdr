@@ -22,9 +22,6 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from application.cs_hosts import queries as host_queries
-from application.es_endpoints import commands as endpoint_commands
-
 SPLUNK_AUTH = {"Authorization": "Basic " + base64.b64encode(b"admin:mockdr-admin").decode()}
 FORM = {"Content-Type": "application/x-www-form-urlencoded", **SPLUNK_AUTH}
 JSON_OUT = {"output_mode": "json"}
@@ -56,7 +53,7 @@ class TestFalconHostGroupsTakeACollection:
                 {"name": "zzz-two", "group_type": "static", "description": "second"},
             ],
         })
-        assert resp.status_code == 200
+        assert resp.status_code == 201
         made = resp.json()["resources"]
         assert [g["name"] for g in made] == ["zzz-one", "zzz-two"]
         assert made[1]["description"] == "second"
@@ -445,9 +442,10 @@ class TestWhereAnEntryLives:
         assert entry["acl"]["sharing"] == "system"
 
     def test_a_macro_is_a_knowledge_object(self, client: TestClient) -> None:
+        # The first macro by name is the CIM add-on's, in its own app.
         entry = self._entry(client, "admin/macros")
         assert entry["id"].startswith(
-            "https://localhost:8089/servicesNS/nobody/search/admin/macros/")
+            "https://localhost:8089/servicesNS/nobody/Splunk_SA_CIM/admin/macros/")
         # The four members that say who may re-share it.
         assert entry["acl"]["can_change_perms"] is True
         assert entry["acl"]["can_share_app"] is True
@@ -1745,11 +1743,11 @@ class TestHidingAHostIsSomethingFalconCanUndo:
                               headers=cs).json()["resources"]
 
         assert visible() == 1
-        assert self._act(client, cs, "hide_host", device).status_code == 200
+        assert self._act(client, cs, "hide_host", device).status_code == 202
         assert visible() == 0
         assert [h["device_id"] for h in hidden()] == [device]
 
-        assert self._act(client, cs, "unhide_host", device).status_code == 200
+        assert self._act(client, cs, "unhide_host", device).status_code == 202
         assert visible() == 1
         assert hidden() == []
 
@@ -2879,11 +2877,11 @@ class TestAnActionThatSettles:
 
         # Held open, then closed, rather than raced: on a loaded runner the
         # second between the write and the read is not reliably a second.
-        monkeypatch.setattr(host_queries, "_SETTLE_SECONDS", 3600.0)
+        monkeypatch.setattr("application.settling.SETTLE_SECONDS", 3600.0)
         self._act(client, headers, host_id, "contain")
         assert self._host_status(client, headers, host_id) == "containment_pending"
 
-        monkeypatch.setattr(host_queries, "_SETTLE_SECONDS", 0.0)
+        monkeypatch.setattr("application.settling.SETTLE_SECONDS", 0.0)
         assert self._host_status(client, headers, host_id) == "contained"
 
     def test_lifting_containment_settles_too(
@@ -2892,13 +2890,13 @@ class TestAnActionThatSettles:
         headers = self._falcon(client)
         host_id = self._a_normal_host(client, headers)
 
-        monkeypatch.setattr(host_queries, "_SETTLE_SECONDS", 3600.0)
+        monkeypatch.setattr("application.settling.SETTLE_SECONDS", 3600.0)
         self._act(client, headers, host_id, "contain")
         self._act(client, headers, host_id, "lift_containment")
         assert self._host_status(client, headers, host_id) == (
             "lift_containment_pending")
 
-        monkeypatch.setattr(host_queries, "_SETTLE_SECONDS", 0.0)
+        monkeypatch.setattr("application.settling.SETTLE_SECONDS", 0.0)
         assert self._host_status(client, headers, host_id) == "normal"
 
     def _agent(self, client: TestClient) -> str:
@@ -2913,18 +2911,20 @@ class TestAnActionThatSettles:
         # Hold the window open rather than racing it: a loaded runner spent
         # more than the settle second between the write and the read, and
         # read back an action that had already finished.
-        monkeypatch.setattr(endpoint_commands, "_SETTLE_SECONDS", 3600.0)
+        monkeypatch.setattr("application.settling.SETTLE_SECONDS", 3600.0)
         action = client.post("/kibana/api/endpoint/action/isolate",
                              headers=self.KBN,
                              json={"endpoint_ids": [agent], "comment": "x"}).json()
-        assert action["status"] == "pending"
-        assert action["completed_at"] is None
+        assert action["data"]["status"] == "pending"
+        assert action["data"]["isCompleted"] is False
+        assert "completedAt" not in action["data"]
 
-        monkeypatch.setattr(endpoint_commands, "_SETTLE_SECONDS", 0.0)
-        settled = client.get(f"/kibana/api/endpoint/action/{action['id']}",
-                             headers=self.KBN).json()
+        monkeypatch.setattr("application.settling.SETTLE_SECONDS", 0.0)
+        settled = client.get(f"/kibana/api/endpoint/action/{action['action']}",
+                             headers=self.KBN).json()["data"]
         assert settled["status"] == "successful"
-        assert settled["completed_at"]
+        assert settled["isCompleted"] is True
+        assert settled["completedAt"]
 
     def test_the_status_is_one_kibana_validates(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch,
@@ -2934,7 +2934,7 @@ class TestAnActionThatSettles:
         agent = self._agent(client)
         client.post("/kibana/api/endpoint/action/isolate", headers=self.KBN,
                     json={"endpoint_ids": [agent], "comment": "x"})
-        monkeypatch.setattr(endpoint_commands, "_SETTLE_SECONDS", 0.0)
+        monkeypatch.setattr("application.settling.SETTLE_SECONDS", 0.0)
         listing = client.get("/kibana/api/endpoint/action", headers=self.KBN).json()
         assert {a["status"] for a in listing["data"]} <= {
             "failed", "pending", "successful"}
@@ -2944,7 +2944,7 @@ class TestAnActionThatSettles:
     ) -> None:
         """`action_status` counted upwards for ever."""
         agent = self._agent(client)
-        monkeypatch.setattr(endpoint_commands, "_SETTLE_SECONDS", 3600.0)
+        monkeypatch.setattr("application.settling.SETTLE_SECONDS", 3600.0)
         client.post("/kibana/api/endpoint/action/isolate", headers=self.KBN,
                     json={"endpoint_ids": [agent], "comment": "x"})
         pending = client.get("/kibana/api/endpoint/action_status",
@@ -2952,7 +2952,7 @@ class TestAnActionThatSettles:
                              params={"agent_ids": agent}).json()["data"][0]
         assert pending["pending_actions"].get("isolate", 0) >= 1
 
-        monkeypatch.setattr(endpoint_commands, "_SETTLE_SECONDS", 0.0)
+        monkeypatch.setattr("application.settling.SETTLE_SECONDS", 0.0)
         settled = client.get("/kibana/api/endpoint/action_status",
                              headers=self.KBN,
                              params={"agent_ids": agent}).json()["data"][0]
@@ -3033,7 +3033,9 @@ class TestARefusedBearerRequestSaysWhereToGetOne:
     MOUNTS = [
         ("/cs/devices/queries/devices/v1", "/cs/oauth2/token"),
         ("/mde/api/machines", "/mde/oauth2/v2.0/token"),
-        ("/graph/v1.0/users", "/graph/oauth2/v2.0/token"),
+        # Graph's own challenge names the authority's /authorize endpoint,
+        # not the token endpoint (utils/bearer_challenge.py).
+        ("/graph/v1.0/users", "/graph/common/oauth2/authorize"),
     ]
 
     @pytest.mark.parametrize(("path", "token_path"), MOUNTS)
@@ -3952,18 +3954,22 @@ class TestTheConnectorsOwnQueryFindsSomething:
     them, from the same four products.
     """
 
-    def _headers(self, client: TestClient) -> dict:
+    def _headers(
+        self, client: TestClient, scope: str = "https://management.azure.com/.default",
+    ) -> dict:
         token = client.post("/sentinel/oauth2/v2.0/token", data={
             "client_id": "sentinel-mock-client-id",
             "client_secret": "sentinel-mock-client-secret",
             "grant_type": "client_credentials",
-            "scope": "https://management.azure.com/.default",
+            "scope": scope,
         }).json()["access_token"]
         return {"Authorization": f"Bearer {token}"}
 
     def _query(self, client: TestClient, kql: str) -> dict:
+        # The Logs query API takes a token for its own audience, not ARM's.
         return dict(client.post("/sentinel/v1/workspaces/mockdr-workspace/query",
-                                headers=self._headers(client),
+                                headers=self._headers(
+                                    client, "https://api.loganalytics.io/.default"),
                                 json={"query": kql}).json()["tables"][0])
 
     def _connector_tables(self, client: TestClient) -> list[str]:
@@ -4056,7 +4062,7 @@ class TestGraphHuntsTheSameDataDefenderDoes:
         graph = self._hunt(client, "graph", kql)
         mde = self._hunt(client, "mde", kql)
         assert graph.status_code == mde.status_code == 200
-        assert len(graph.json()["Results"]) == len(mde.json()["Results"])
+        assert len(graph.json()["results"]) == len(mde.json()["Results"])
 
     def test_a_where_that_excludes_everything_returns_nothing(
         self, client: TestClient,
@@ -4064,8 +4070,8 @@ class TestGraphHuntsTheSameDataDefenderDoes:
         """It used to return three rows."""
         body = self._hunt(
             client, "graph", "AlertInfo | where Severity == 'zzz-nothing'").json()
-        assert body["Results"] == []
-        assert body["Schema"], "a filtered-out query still has a schema"
+        assert body["results"] == []
+        assert body["schema"], "a filtered-out query still has a schema"
 
     def test_a_table_this_install_does_not_have(
         self, client: TestClient,
@@ -4078,7 +4084,7 @@ class TestGraphHuntsTheSameDataDefenderDoes:
         self, client: TestClient,
     ) -> None:
         """The canned rows named devices no machine here matched."""
-        row = self._hunt(client, "graph", "DeviceInfo | take 1").json()["Results"][0]
+        row = self._hunt(client, "graph", "DeviceInfo | take 1").json()["results"][0]
         machine = client.get(f"/mde/api/machines/{row['DeviceId']}",
                              headers=self._headers(client, "mde"))
         assert machine.status_code == 200

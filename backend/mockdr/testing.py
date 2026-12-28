@@ -166,19 +166,26 @@ class MockdrClient:
 
         Args:
             name: Scenario key.  One of: ``mass_infection``,
-                ``agent_offline``, ``quiet_day``, ``apt_campaign``.
+                ``agent_offline``, ``quiet_day``, ``apt_campaign``
+                (SentinelOne), ``compliance_drift``, ``mfa_gap``,
+                ``risky_signin_wave``, ``license_exhaustion`` (Graph).
 
         Returns:
             Scenario result dict from the ``/_dev/scenario`` endpoint.
 
         Raises:
             httpx.HTTPStatusError: When the server returns a 4xx or 5xx
-                status code.
+                status code -- including a 400 for a name that is not a
+                scenario.
         """
         return self.post("/_dev/scenario", json={"scenario": name})
 
     def reset(self) -> dict[str, Any]:
         """Reset all data to the initial deterministic seed state.
+
+        Tokens and Splunk sessions already issued stay valid, so a vendor SDK
+        that caches its token keeps working; fault injection is turned off
+        and a running playbook is cancelled.
 
         Returns:
             Reset confirmation dict from the ``/_dev/reset`` endpoint.

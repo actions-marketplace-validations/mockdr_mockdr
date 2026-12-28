@@ -459,11 +459,15 @@ def _action_ids(client: TestClient, headers: dict, endpoints: list, scripts: lis
         {"script_uid": scripts[0]["script_uid"] if scripts else "", "timeout": 600,
          "filters": selects},
     )
-    query = reply("/xql/start_xql_query/", {"query": "dataset = xdr_data | limit 5"})
+    # `start_xql_query` answers the execution id itself as `reply`, a string.
+    query = client.post(
+        "/xdr/public_api/v1/xql/start_xql_query/", headers=headers,
+        json={"request_data": {"query": "dataset = xdr_data | limit 5"}},
+    ).json().get("reply")
     return {
         "retrieval_action_id": str(retrieval.get("action_id", "x")),
         "script_action_id": str(run.get("action_id", "x")),
-        "xql_query_id": str(query.get("query_id", "x")),
+        "xql_query_id": query if isinstance(query, str) and query else "x",
     }
 
 
@@ -503,6 +507,9 @@ PLATFORMS = {
         "default_body": {},
         "requests": {
             "POST /devices/entities/devices/v2": {"json": {"ids": "{device_ids}"}},
+            # gofalcon sends these ids as repeated parameters (collectionFormat
+            # multi); a list placeholder goes on the wire the same way.
+            "GET /devices/entities/devices/v2": {"params": {"ids": "{device_ids}"}},
             "GET /devices/entities/host-groups/v1": {"params": {"ids": "{group_ids}"}},
             "GET /devices/combined/host-group-members/v1": {"params": {"id": "{group_ids}"}},
             "POST /alerts/entities/alerts/v2": {"json": {"composite_ids": "{alert_ids}"}},
@@ -690,8 +697,12 @@ PLATFORMS = {
             "POST /public_api/v1/scripts/get_script_execution_results": {
                 "json": {"request_data": {"action_id": "{script_action_id}"}}
             },
+            "POST /public_api/v1/xql/start_xql_query": {
+                "json": {"request_data": {"query": "dataset = xdr_data | limit 5"}}
+            },
             "POST /public_api/v1/xql/get_query_results": {
-                "json": {"request_data": {"query_id": "{xql_query_id}"}}
+                # waits for the results, rather than answering PENDING
+                "json": {"request_data": {"query_id": "{xql_query_id}", "pending_flag": False}}
             },
             "POST /public_api/v1/scripts/get_script_metadata/": {
                 "json": {"request_data": {"script_uid": "{script_uid}"}}
@@ -774,6 +785,12 @@ PLATFORMS = {
                 "json": {"Comment": "drift", "ScanType": "Quick"}
             },
             "POST /api/advancedqueries/run": {"json": {"Query": "DeviceInfo | take 1"}},
+            # `alertIds` is Required (batch-update-alerts); without it the
+            # route answers 400 and the audit recorded a refusal, not the
+            # documented empty 200.
+            "POST /api/alerts/batchUpdate": {
+                "json": {"alertIds": ["drift-probe"], "status": "Resolved"},
+            },
         },
     },
     "sentinelone": {
@@ -783,6 +800,19 @@ PLATFORMS = {
         # "Relevant only for FAILED and FAILED_CLIENT DV errors" — the
         # swagger's own words for this member.
         "conditional": ("data.responseError",),
+        # Members real replies carry that the swagger omits, by recording.
+        # The alert's agent is in every recorded /cloud-detection/alerts
+        # reply -- demisto/content SentinelOneEventCollector test_data/
+        # alerts.json, elastic/integrations sentinel_one alert pipeline
+        # captures -- and XSOAR's SentinelOne-V2 reads it unguarded.
+        "beyond_spec": {
+            "GET /cloud-detection/alerts": {
+                f"data[*].agentRealtimeInfo{member}" for member in (
+                    "", ".id", ".infected", ".isActive", ".isDecommissioned",
+                    ".machineType", ".name", ".os", ".uuid",
+                )
+            },
+        },
         "spec_prefix": "/web/api/v2.1",
         "params": {},
         "fill": {},
@@ -1311,6 +1341,7 @@ def main(platform: str) -> int:
         if not declared:
             continue
         key = f"{method} {route}"
+        declared |= set(cfg.get("beyond_spec", {}).get(key, ()))
         if key in cfg.get("skip", {}):
             print(f"  -  {method} {route}: {cfg['skip'][key]} (skipped)")
             continue

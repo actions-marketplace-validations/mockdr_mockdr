@@ -14,6 +14,7 @@ const machine = ref<MdeMachine | null>(null)
 const alerts = ref<MdeAlert[]>([])
 const loading = ref(true)
 const actionLoading = ref(false)
+const actionError = ref<string | null>(null)
 const activeTab = ref('overview')
 
 const TABS = [
@@ -42,6 +43,7 @@ function severityBadgeClass(severity: string): string {
 async function performAction(action: 'isolate' | 'unisolate' | 'quickScan' | 'fullScan'): Promise<void> {
   if (!machine.value) return
   actionLoading.value = true
+  actionError.value = null
   try {
     if (action === 'isolate') {
       await mdeMachinesApi.isolate(id, 'Isolated from detail view')
@@ -53,6 +55,12 @@ async function performAction(action: 'isolate' | 'unisolate' | 'quickScan' | 'fu
     // Refresh
     const res = await mdeMachinesApi.get(id)
     machine.value = res
+  } catch (e: unknown) {
+    // Defender refuses a second action of a kind while one is pending
+    // (ActiveRequestAlreadyExists); say so rather than fail silently.
+    const vendor = (e as { response?: { data?: { error?: { message?: string } } } })
+      .response?.data?.error?.message
+    actionError.value = vendor ?? (e instanceof Error ? e.message : 'Action failed')
   } finally {
     actionLoading.value = false
   }
@@ -63,7 +71,7 @@ onMounted(async () => {
     await ensureMdeAuth()
     const [machineRes, alertsRes] = await Promise.all([
       mdeMachinesApi.get(id),
-      mdeAlertsApi.list({ $filter: `machineId eq '${id}'`, $top: 50 }),
+      mdeAlertsApi.forMachine(id),
     ])
     machine.value = machineRes
     alerts.value = alertsRes.value ?? []
@@ -79,6 +87,8 @@ onMounted(async () => {
     <button @click="router.push('/defender/machines')" class="btn-ghost flex items-center gap-2 mb-4 -ml-2">
       <ArrowLeft class="w-4 h-4" /> MDE Machines
     </button>
+
+    <div v-if="actionError" class="error-banner mb-4" role="alert">{{ actionError }}</div>
 
     <div v-if="loading" class="card p-6"><LoadingSkeleton :rows="8" /></div>
 
@@ -121,13 +131,12 @@ onMounted(async () => {
 
         <div class="space-y-2 text-sm">
           <div v-for="[k, v] in [
-            ['Machine ID', machine.machineId],
+            ['Machine ID', machine.id],
             ['OS Platform', machine.osPlatform],
-            ['OS Version', machine.osVersion],
+            ['OS Version', machine.version],
             ['Health Status', machine.healthStatus],
             ['Risk Score', machine.riskScore],
             ['Exposure Level', machine.exposureLevel],
-            ['Agent Version', machine.agentVersion],
             ['Last IP', machine.lastIpAddress],
             ['External IP', machine.lastExternalIpAddress],
             ['AAD Joined', machine.isAadJoined ? 'Yes' : 'No'],
@@ -175,14 +184,13 @@ onMounted(async () => {
               <div class="grid grid-cols-2 gap-x-6 gap-y-0 text-sm">
                 <div v-for="[k, v] in [
                   ['Computer Name', machine.computerDnsName],
-                  ['Machine ID', machine.machineId],
+                  ['Machine ID', machine.id],
                   ['OS Platform', machine.osPlatform],
-                  ['OS Version', machine.osVersion],
+                  ['OS Version', machine.version],
                   ['Health Status', machine.healthStatus],
                   ['Risk Score', machine.riskScore],
                   ['Exposure Level', machine.exposureLevel],
-                  ['Agent Version', machine.agentVersion],
-                  ['AAD Device ID', machine.aadDeviceId],
+                        ['AAD Device ID', machine.aadDeviceId],
                   ['RBAC Group', machine.rbacGroupName],
                   ['First Seen', machine.firstSeen],
                   ['Last Seen', machine.lastSeen],
@@ -209,7 +217,7 @@ onMounted(async () => {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="alert in alerts" :key="alert.alertId" class="table-row">
+                <tr v-for="alert in alerts" :key="alert.id" class="table-row">
                   <td class="table-cell">
                     <div class="font-medium text-s1-text text-sm truncate max-w-[200px]">{{ alert.title }}</div>
                   </td>

@@ -12,15 +12,16 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from urllib.parse import unquote
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 
-from api.es_auth import optional_es_auth, require_es_auth
+from api.es_auth import optional_es_auth, require_es_auth, require_kbn_xsrf
 from application.es_endpoints import queries as endpoint_queries
 from config import APP_VERSION
-from utils.es_response import build_kbn_error_response
+from utils.es_response import KIBANA_VERSION, build_kbn_error_response
 from utils.kibana_query import (
     EXCESS,
     INVALID_KEYS,
@@ -31,7 +32,7 @@ from utils.kibana_query import (
 
 router = APIRouter(tags=["Kibana Platform"])
 
-_KIBANA_VERSION = "8.12.0"
+_KIBANA_VERSION = KIBANA_VERSION
 
 
 @router.get("/api/status", dependencies=[refuses_unknown("v8format")])
@@ -49,7 +50,7 @@ async def kibana_status(request: Request) -> dict:
         "uuid": "mockdr-0000-0000-0000-000000000001",
         "version": {
             "number": _KIBANA_VERSION,
-            "build_hash": "a1b2c3d4e5f6",
+            "build_hash": "8aa0b59da12c996e3048d8875446667ee6e15c7f",  # the v8.15.0 tag
             "build_number": 68900,
             "build_snapshot": False,
             # "traditional" is what a self-managed Kibana 8 reports; the
@@ -361,6 +362,11 @@ async def console_proxy(
     path: str | None = Query(default=None),
     method: str = Query(default="GET"),
     _: dict = Depends(require_es_auth),
+    # The proxy route does not opt out of the xsrf check (console plugin,
+    # routes/api/console/proxy/index.ts at v8.15.0, sets no `xsrfRequired`)
+    # and the default `server.xsrf.allowlist` is empty, so it needs the
+    # header — checked after authentication, where Kibana checks it.
+    __: None = Depends(require_kbn_xsrf),
 ) -> Response:
     """Talk to Elasticsearch through Kibana, the way the console does.
 
@@ -383,7 +389,7 @@ async def console_proxy(
     ) as client:
         answer = await client.request(
             method.upper(),
-            f"/elastic/{path.lstrip('/')}",
+            _console_target(path),
             content=body or None,
             headers={
                 "Authorization": request.headers.get("authorization", ""),
@@ -397,6 +403,29 @@ async def console_proxy(
             media_type="application/json; charset=utf-8",
         )
     return Response(content=answer.text, media_type=content_type)
+
+
+def _console_target(path: str) -> str:
+    """The path under this instance's Elasticsearch mount that ``path`` names.
+
+    Kibana hands the path to its Elasticsearch host, where a ``..`` segment
+    can climb no higher than the cluster's root. Here the cluster's root is
+    ``/elastic`` on an app that serves every other vendor too, and httpx
+    resolves dot segments before sending: ``path=../web/api/v2.1/...`` left
+    the mount and reached the SentinelOne API — and a path naming the console
+    proxy itself recursed through it. Dot segments are resolved here, clamped
+    at the mount's root the way the cluster clamps them at its own.
+    """
+    raw_path, sep, query = path.partition("?")
+    segments: list[str] = []
+    for segment in raw_path.split("/"):
+        if unquote(segment) == "..":
+            if segments:
+                segments.pop()
+        elif unquote(segment) != ".":
+            segments.append(segment)
+    resolved = "/".join(segments).lstrip("/")
+    return f"/elastic/{resolved}{sep}{query}"
 
 
 def _console_json(text: str) -> str:

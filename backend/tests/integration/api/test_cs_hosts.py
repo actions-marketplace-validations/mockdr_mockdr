@@ -6,8 +6,6 @@ device actions, and response envelope structure.
 import pytest
 from fastapi.testclient import TestClient
 
-from application.cs_hosts import queries as host_queries
-
 
 def _cs_auth(client: TestClient) -> dict[str, str]:
     """Authenticate and return CS Bearer headers."""
@@ -227,7 +225,7 @@ class TestDeviceActions:
         about what the pending state is called, not about when it ends —
         `test_lift_containment` beside it holds the clock the same way.
         """
-        monkeypatch.setattr(host_queries, "_SETTLE_SECONDS", 3600.0)
+        monkeypatch.setattr("application.settling.SETTLE_SECONDS", 3600.0)
         headers = _cs_auth(client)
         host_id = self._get_normal_host_id(client, headers)
 
@@ -237,7 +235,7 @@ class TestDeviceActions:
             params={"action_name": "contain"},
             json={"ids": [host_id]},
         )
-        assert resp.status_code == 200
+        assert resp.status_code == 202
 
         # Verify the host status changed
         entity_resp = client.post(
@@ -260,7 +258,7 @@ class TestDeviceActions:
         # The state settles a second after the action, and a loaded test run
         # can spend that second between the two calls below. This test is
         # about which state it goes through, not about when it leaves it.
-        monkeypatch.setattr(host_queries, "_SETTLE_SECONDS", 3600.0)
+        monkeypatch.setattr("application.settling.SETTLE_SECONDS", 3600.0)
         headers = _cs_auth(client)
         host_id = self._get_normal_host_id(client, headers)
 
@@ -279,7 +277,7 @@ class TestDeviceActions:
             params={"action_name": "lift_containment"},
             json={"ids": [host_id]},
         )
-        assert resp.status_code == 200
+        assert resp.status_code == 202
 
         entity_resp = client.post(
             "/cs/devices/entities/devices/v2",
@@ -333,7 +331,7 @@ class TestDeviceActions:
             params={"action_name": "hide_host"},
             json={"ids": [host_id]},
         )
-        assert resp.status_code == 200
+        assert resp.status_code == 202
 
         # Host should no longer appear in entities
         entity_resp = client.post(

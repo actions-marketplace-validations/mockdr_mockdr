@@ -67,14 +67,23 @@ XDR_ERR_NOT_FOUND = "XDR Not found: The provided URL may not be of an active XDR
 XDR_ERR_TOO_LARGE = "Request entity too large. Please reach out to the XDR support team."
 XDR_ERR_INTERNAL = "XDR internal server error."
 
-XDR_DOCUMENTED_ERRORS: dict[int, str] = {
-    401: XDR_ERR_UNAUTHORIZED,
-    402: XDR_ERR_LICENSE,
-    403: XDR_ERR_FORBIDDEN,
-    404: XDR_ERR_NOT_FOUND,
-    413: XDR_ERR_TOO_LARGE,
-    500: XDR_ERR_INTERNAL,
-}
+#: What Cortex answers an endpoint action -- isolate, scan, a script run --
+#: whose target selects no endpoint the tenant has: a 500 whose message
+#: XSOAR's CoreIRApiModule matches (``catch_and_exit_gracefully``, called by
+#: ``isolate_endpoint_command`` and ``quarantine_files_command``) and turns
+#: into "The operation executed is not supported on the given machine." The
+#: wording is the one its tests mock (``GRACEFULLY_FAILING`` in
+#: CoreIRApiModule_test.py); Cortex's own 500s open with the same "An error
+#: occurred while processing XDR public API".
+XDR_ERR_NO_ENDPOINT = (
+    "An error occurred while processing XDR public API - No endpoint was found "
+    "for creating the requested action"
+)
+
+
+def no_endpoint_error() -> dict:
+    """The 500 body for an action whose target selects no endpoint."""
+    return build_xdr_error(500, XDR_ERR_NO_ENDPOINT)
 
 
 def build_xdr_error(err_code: int, err_msg: str, err_extra: str | None = None) -> dict:
@@ -156,6 +165,45 @@ def serialise_endpoint(record: dict) -> dict:
     same record.
     """
     rendered = dict(record)
+    rendered.pop("isolation_requested_at", None)  # mockdr's own bookkeeping
     tags = rendered.pop("endpoint_tags", []) or []
     rendered["endpointTags"] = ",".join(tags) if isinstance(tags, list) else str(tags)
     return rendered
+
+
+#: The most records Cortex answers per page on the routes that page with
+#: `search_from`/`search_to` and document a ceiling: incidents ("0 <
+#: search_size <= 100", Palo Alto LIVEcommunity on get_incidents) and
+#: endpoints (XSOAR CoreIRApiModule `get_endpoints_command`: "the max limit
+#: supported by the API (100)").
+XDR_MAX_PAGE = 100
+
+
+def page_bounds(request_data: dict, cap: int | None = None) -> tuple[int, int]:
+    """The ``search_from``/``search_to`` slice a request asks for.
+
+    A string, float or object here used to reach a list slice and answer a
+    plain 500 (``"0"`` included); it is the request's mistake, answered 400
+    in the XDR envelope. ``search_to`` defaults to a page past
+    ``search_from``; with ``cap`` the page is never longer than that.
+    """
+    from fastapi import HTTPException  # local: utils must not import the API layer at module load
+
+    def bound(key: str, default: int) -> int:
+        value = request_data.get(key, default)
+        if value is None:
+            return default
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise HTTPException(
+                status_code=400,
+                detail=build_xdr_error(
+                    400, "Bad Request", f"{key} must be a non-negative integer",
+                ),
+            )
+        return value
+
+    search_from = bound("search_from", 0)
+    search_to = bound("search_to", search_from + (cap or XDR_MAX_PAGE))
+    if cap is not None:
+        search_to = min(search_to, search_from + cap)
+    return search_from, search_to

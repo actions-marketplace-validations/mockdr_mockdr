@@ -5,22 +5,12 @@ mapping S1 agent IDs to CS device IDs via the ``edr_id_map`` collection.
 """
 from __future__ import annotations
 
-import uuid
-
 from repository.store import store
 from utils.cs_fql import apply_fql
-
-
-def _build_id_map() -> dict[str, str]:
-    """Build a mapping from S1 agent_id → CS device_id."""
-    return {
-        agent_id: mapping["cs_device_id"]
-        for agent_id, mapping in (
-            (aid, store.get("edr_id_map", aid))
-            for aid in [m["cs_device_id"] for m in store.get_all("edr_id_map")]
-        )
-        if mapping and "cs_device_id" in mapping
-    }
+from utils.cs_pagination import decode_page_token, encode_page_token
+from utils.cs_response import current_trace_id
+from utils.cs_sort import parse_cs_sort, sort_key
+from utils.nested import get_nested
 
 
 def _build_agent_to_cs_map() -> dict[str, str]:
@@ -77,10 +67,10 @@ def combined_applications(
 
     Args:
         filter_fql: FQL filter string.
-        limit: Page size (max 100).
+        limit: Page size (max 1000).
         offset: Numeric offset (used when ``after`` is not provided).
         sort: Sort expression (e.g. ``"name.asc"``).
-        after: Cursor for next page (stringified index).
+        after: Opaque token from the previous page's ``meta.pagination.after``.
 
     Returns:
         CrowdStrike combined response with Discover application resources.
@@ -114,32 +104,31 @@ def combined_applications(
         discover_apps = apply_fql(discover_apps, filter_fql)
 
     # Sort
-    if sort:
-        parts = sort.rsplit(".", 1)
-        field_name = parts[0]
-        desc = len(parts) > 1 and parts[1].lower() == "desc"
-        discover_apps.sort(
-            key=lambda r: str(r.get(field_name, "")), reverse=desc,
-        )
-    else:
-        discover_apps.sort(key=lambda r: str(r.get("name", "")))
+    field_name, desc = parse_cs_sort(sort, "name", False)
+    discover_apps.sort(
+        key=lambda r: sort_key(get_nested(r, field_name)), reverse=desc,
+    )
 
     total = len(discover_apps)
 
-    # Cursor-based pagination (via ``after``)
-    start = int(after) if after else offset
+    # Cursor-based pagination (via ``after``). The token is opaque, as
+    # Falcon's is: `int(after)` made any token the mock had not minted itself
+    # a 500. And `total` is the whole result on every page, not 0 after the
+    # first — a client that loops while it has fewer than `total` stopped
+    # after one page.
+    start = decode_page_token(after) if after else offset
     page = discover_apps[start : start + limit]
-    next_after = str(start + limit) if start + limit < total else ""
+    next_after = encode_page_token(start + limit) if start + limit < total else ""
 
     return {
         "meta": {
             "query_time": 0.01,
             "powered_by": "discover-api",
-            "trace_id": str(uuid.uuid4()),
+            "trace_id": current_trace_id(),
             "pagination": {
                 "after": next_after,
                 "limit": limit,
-                "total": total if start == 0 else 0,
+                "total": total,
             },
         },
         "resources": page,

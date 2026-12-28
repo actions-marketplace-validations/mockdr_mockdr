@@ -44,8 +44,9 @@ class FirewallDeleteBody(BaseModel):
 # ── Device Control ───────────────────────────────────────────────────────────
 
 class DeviceControlCreateBody(BaseModel):
-    """POST /device-control."""
+    """POST /device-control: the rule, and the scope it is created at."""
     data: dict = Field(default_factory=dict)
+    filter: dict = Field(default_factory=dict)
 
 
 class DeviceControlUpdateBody(BaseModel):
@@ -107,21 +108,10 @@ class GroupMoveAgentsBody(BaseModel):
 
 # ── Exclusions & Restrictions ────────────────────────────────────────────────
 
-class ExclusionCreateBody(BaseModel):
-    """POST /exclusions."""
-    data: dict = Field(default_factory=dict)
-    filter: dict = Field(default_factory=dict)
-
 
 class BulkDeleteBody(BaseModel):
     """Generic bulk delete: {"data": {"ids": [...]}}."""
     data: dict = Field(default_factory=dict)
-
-
-class RestrictionCreateBody(BaseModel):
-    """POST /restrictions."""
-    data: dict = Field(default_factory=dict)
-    filter: dict = Field(default_factory=dict)
 
 
 # ── IOC ──────────────────────────────────────────────────────────────────────
@@ -208,8 +198,14 @@ class FetchFilesBody(BaseModel):
 
 
 class RemoteScriptBody(BaseModel):
-    """POST /remote-scripts/execute."""
+    """POST /remote-scripts/execute.
+
+    ``filter`` names the agents, as on every agent action; without it here
+    the model dropped the member the swagger requires and every documented
+    call was refused as unscoped.
+    """
     data: dict = Field(default_factory=dict)
+    filter: dict = Field(default_factory=dict)
 
 
 # ── Deep Visibility ─────────────────────────────────────────────────────────
@@ -222,16 +218,12 @@ class DvInitQueryBody(BaseModel):
     queryType: list[str] = []
 
 
-class DvCancelQueryBody(BaseModel):
-    """POST /dv/cancel-query."""
-    queryId: str
-
-
 # ── STAR Rules ──────────────────────────────────────────────────────────────
 
 class StarRuleCreateBody(BaseModel):
-    """POST /cloud-detection/rules."""
+    """POST /cloud-detection/rules: the rule, and the scope it is created at."""
     data: dict = Field(default_factory=dict)
+    filter: dict = Field(default_factory=dict)
 
 
 # ── Proxy ───────────────────────────────────────────────────────────────────

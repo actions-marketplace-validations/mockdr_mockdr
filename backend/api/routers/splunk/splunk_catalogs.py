@@ -3,12 +3,12 @@
 An endpoint sweep against 10.4.2 found every one of these answering 404
 here: the health tree a monitor polls, the extended index list an app reads
 sizes from, the licence a client checks before offering a feature, and the
-knowledge objects — macros, event types, source types, lookups — that
+knowledge objects — macros, event types, source types — that
 content packs enumerate.
 
 Where mockdr has the thing, it serves it: an index per index, a source type
 per sourcetype its events carry, and the ``notable`` macro its own SPL
-understands. Where it has none — no lookups, no monitored files — it serves
+understands. Where it has none — no event types, no monitored files — it serves
 an *empty collection* rather than a 404, which is the difference between
 "this deployment has none" and "this endpoint does not exist".
 
@@ -25,14 +25,35 @@ from api.splunk_auth import require_splunk_auth
 from repository.splunk.splunk_event_repo import splunk_event_repo
 from repository.splunk.splunk_index_repo import splunk_index_repo
 from utils.splunk.response import build_splunk_entry, build_splunk_envelope, complete
+from utils.splunk.spl_macros import MACROS, Macro
 
 router = APIRouter(tags=["Splunk Catalogs"])
 
-#: The macro mockdr's SPL knows: `notable` stands for the notable index, and
-#: Splunk ES content is written in terms of it.
-_MACROS = {
-    "notable": "search index=notable",
-}
+#: The macros mockdr's SPL expands (``utils/splunk/spl_macros.py``):
+#: `notable` stands for the notable index, and Splunk ES content is written
+#: in terms of it; `drop_dm_object_name(1)` is the CIM add-on's.
+
+#: What splunkd puts in a macro's content beyond the five every macro
+#: carries. Measured on 10.4.2 across the eight macros a stock install
+#: ships: `args` appears only on a macro that takes arguments,
+#: `errormsg` and `validation` only on one that validates them, and
+#: `iseval` only on an eval macro (`comment(1)`). The recorded fixture is
+#: a composite of three different macros, so completing from it gave
+#: `notable` an argument it does not take and `histperc`'s error message
+#: about `perc` and `hist_rate` -- three members splunkd would have
+#: omitted, one of them describing a different macro entirely.
+_MACRO_OPTIONAL = ("args", "errormsg", "iseval", "validation")
+
+
+def _macro_content(macro: Macro) -> dict:
+    """A macro's content: the five every macro carries, and ``args`` if it takes any."""
+    content = complete({"definition": macro.definition, "disabled": False}, "macro")
+    for optional in _MACRO_OPTIONAL:
+        content.pop(optional, None)
+    content["eai:appName"] = macro.app
+    if macro.args:
+        content["args"] = ",".join(macro.args)
+    return content
 
 #: A knowledge object — a macro, an event type, a lookup — carries four more
 #: acl members than a system entry does, because it can be shared.
@@ -138,13 +159,14 @@ def macros(
     entries = [
         build_splunk_entry(
             name,
-            complete({"definition": definition, "disabled": False}, "macro"),
+            _macro_content(macro),
             collection="admin/macros",
             links=("_reload", "alternate", "disable", "edit", "list"),
             fields=False,
-            acl_extra={"perms": {"read": ["*"], "write": ["admin", "power"]}},
+            acl_extra={"app": macro.app,
+                       "perms": {"read": ["*"], "write": ["admin", "power"]}},
         )
-        for name, definition in sorted(_MACROS.items())
+        for name, macro in sorted(MACROS.items())
     ]
     return _collection(entries, "admin/macros", _knowledge_links("admin/macros"))
 
@@ -163,13 +185,13 @@ def macro(
     just named. splunkd serves it, with the `fields` block a single read
     carries and the listing does not.
     """
-    if name not in _MACROS:
+    if name not in MACROS:
         raise HTTPException(status_code=404, detail={"messages": [
             {"type": "ERROR", "text": f"Could not find object id={name}"},
         ]})
     entry = build_splunk_entry(
         name,
-        complete({"definition": _MACROS[name], "disabled": False}, "macro"),
+        _macro_content(MACROS[name]),
         collection="admin/macros",
         links=("_reload", "alternate", "disable", "edit", "list"),
         # Measured on 10.4.2: the definition is required, the rest optional.
@@ -178,7 +200,8 @@ def macro(
             "optional": ["args", "disabled", "errormsg", "iseval", "validation"],
             "wildcard": [],
         },
-        acl_extra={"perms": {"read": ["*"], "write": ["admin", "power"]}},
+        acl_extra={"app": MACROS[name].app,
+                   "perms": {"read": ["*"], "write": ["admin", "power"]}},
     )
     return _collection([entry], "admin/macros", _knowledge_links("admin/macros"))
 
@@ -214,16 +237,47 @@ def eventtypes(_user: dict = Depends(require_splunk_auth)) -> dict:
     return _collection([], "saved/eventtypes", _knowledge_links("saved/eventtypes"))
 
 
-@router.get("/services/data/transforms/lookups")
-def lookup_transforms(_user: dict = Depends(require_splunk_auth)) -> dict:
-    """Lookup definitions, of which this deployment has none."""
-    return _collection([], "data/transforms/lookups", _knowledge_links("data/transforms/lookups"))
+#: The input kinds this deployment serves, as ``data/inputs`` lists them: a
+#: kind that is a collection of inputs offers ``create``; ``tcp`` is a
+#: namespace over its own kinds and offers none.
+_INPUT_KINDS: dict[str, tuple[str, ...]] = {"": ("http", "monitor", "tcp"), "tcp": ("raw",)}
+_INPUT_NAMESPACES = frozenset({"tcp"})
 
 
-@router.get("/services/data/lookup-table-files")
-def lookup_files(_user: dict = Depends(require_splunk_auth)) -> dict:
-    """Lookup table files, of which this deployment has none."""
-    return _collection([], "data/lookup-table-files", _knowledge_links("data/lookup-table-files"))
+def _input_kinds(parent: str) -> dict:
+    """The ``data/inputs[/parent]`` listing of input kinds.
+
+    splunklib's ``service.inputs`` starts here: ``Inputs.kinds`` reads
+    ``GET data/inputs``, takes each entry whose links include ``create`` as
+    a kind, and descends into the ones that do not (``client.py``,
+    ``Inputs._get_kind_list``); ``inputs.list()`` then reads each kind's
+    collection. The listing was not served, so ``service.inputs.list()``
+    raised ``HTTPError 404`` before it reached the collections that are.
+    """
+    collection = f"data/inputs/{parent}".rstrip("/")
+    entries = []
+    for kind in _INPUT_KINDS[parent]:
+        namespace = not parent and kind in _INPUT_NAMESPACES
+        entry = build_splunk_entry(
+            kind, {}, collection=collection, fields=False,
+            links=("alternate", "list") if namespace else ("alternate", "list", "create"),
+        )
+        if "create" in entry["links"]:
+            entry["links"]["create"] = f"{entry['links']['alternate']}/_new"
+        entries.append(entry)
+    return _collection(entries, collection)
+
+
+@router.get("/services/data/inputs")
+def input_kinds(_user: dict = Depends(require_splunk_auth)) -> dict:
+    """The input kinds -- see :func:`_input_kinds`."""
+    return _input_kinds("")
+
+
+@router.get("/services/data/inputs/tcp")
+def tcp_input_kinds(_user: dict = Depends(require_splunk_auth)) -> dict:
+    """The TCP input kinds -- see :func:`_input_kinds`."""
+    return _input_kinds("tcp")
 
 
 @router.get("/services/data/inputs/monitor")

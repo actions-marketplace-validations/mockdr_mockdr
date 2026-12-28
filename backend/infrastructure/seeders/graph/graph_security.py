@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import random
+from collections import Counter
 
 from faker import Faker
 
@@ -94,6 +95,31 @@ _MDE_SEVERITY_MAP: dict[str, str] = {
     "High": "high",
 }
 
+#: Defender's detection sources under the names `microsoft.graph.security
+#: .detectionSource` declares. Every Graph alert here answered
+#: `customDetection` whatever raised it, so a console grouping alerts by
+#: where they came from drew one bar, and an alert Defender attributed to
+#: its antivirus arrived in Graph as a custom detection.
+_MDE_DETECTION_SOURCE_MAP: dict[str, str] = {
+    "CustomDetection": "customDetection",
+    "WindowsDefenderAv": "antivirus",
+    "AutomatedInvestigation": "automatedInvestigation",
+    "WindowsDefenderAtp": "microsoftDefenderForEndpoint",
+    # Defender's own third-party feed has no member of its own in Graph's
+    # vocabulary; `unknown` is the sentinel the enum declares for that.
+    "ThirdPartyApis": "unknown",
+}
+
+#: And the state of the investigation behind it. Defender leaves this empty
+#: on an alert nothing has investigated, which `unknown` is the enum's word
+#: for; the answer carried null, which is not a member at all.
+_MDE_INVESTIGATION_STATE_MAP: dict[str, str] = {
+    "SuccessfullyRemediated": "successfullyRemediated",
+    "Benign": "benign",
+    "": "unknown",
+}
+
+
 _SEVERITY_RANK: dict[str, int] = {
     "informational": 0,
     "low": 1,
@@ -101,38 +127,43 @@ _SEVERITY_RANK: dict[str, int] = {
     "high": 3,
 }
 
-#: Where an MDE indicator's value belongs on a ``tiIndicator``. Graph has no
-#: ``indicatorValue``: the observable goes in the property that names it, and
-#: a file hash carries its algorithm in ``fileHashType`` beside it.
-_MDE_OBSERVABLE_MAP: dict[str, tuple[str, str | None]] = {
-    "FileSha256": ("fileHashValue", "sha256"),
-    "FileSha1": ("fileHashValue", "sha1"),
-    "FileMd5": ("fileHashValue", "md5"),
-    "IpAddress": ("networkDestinationIPv4", None),
-    "DomainName": ("domainName", None),
-    "Url": ("url", None),
-}
 
-_MDE_ACTION_MAP: dict[str, str] = {
-    "Alert": "alert",
-    "AlertAndBlock": "block",
-    "Allowed": "allow",
-    "Block": "block",
-    "Warn": "alert",
-    "Audit": "alert",
-    "BlockAndRemediate": "block",
-}
+def _incident_state(group: list[GraphSecurityAlert]) -> tuple[str, str | None, str | None]:
+    """What an incident's own status, classification and determination are.
 
-_CONTROL_SCORE_NAMES: list[str] = [
-    "MFARegistration",
-    "AdminMFAV2",
-    "BlockLegacyAuthentication",
-    "RoleOverlap",
-    "SigninRiskPolicy",
-    "UserRiskPolicy",
-    "IntegratedApps",
-    "OneAdmin",
-]
+    An incident is the alerts it groups, and in Microsoft 365 Defender its
+    state follows theirs: it is resolved once they all are, in progress once
+    somebody has started, and active otherwise; and where its alerts agree on
+    a classification, the incident carries it.
+
+    Every incident here was born `active` with neither field set, so 15 of 15
+    had the same status and none could be filtered by any other, while the
+    alerts underneath them were new, in progress and resolved. Two members of
+    `incidentStatus` stay unseeded on purpose -- `redirected` means merged
+    into another incident and `awaitingAction` means a pending approval, and
+    this mock models neither, so answering with them would be a claim about
+    a relationship nothing here has.
+
+    Args:
+        group: The alerts this incident groups.
+
+    Returns:
+        The incident's status, and its classification and determination
+        where its alerts agree on one.
+    """
+    statuses = {alert.status for alert in group}
+    if statuses == {"resolved"}:
+        status = "resolved"
+    elif statuses & {"inProgress", "resolved"}:
+        status = "inProgress"
+    else:
+        status = "active"
+
+    classifications = {a.classification for a in group if a.classification}
+    determinations = {a.determination for a in group if a.determination}
+    classification = classifications.pop() if len(classifications) == 1 else None
+    determination = determinations.pop() if len(determinations) == 1 else None
+    return status, classification, determination
 
 
 def seed_graph_security(fake: Faker) -> None:
@@ -170,7 +201,7 @@ def seed_graph_security(fake: Faker) -> None:
             cls_map = {
                 "TruePositive": "truePositive",
                 "FalsePositive": "falsePositive",
-                "BenignPositive": "informationalExpectedActivity",
+                "Informational, expected activity": "informationalExpectedActivity",
             }
             classification = cls_map.get(mde_alert.classification)
         if mde_alert.determination:
@@ -192,7 +223,10 @@ def seed_graph_security(fake: Faker) -> None:
             classification=classification,
             determination=determination,
             serviceSource="microsoftDefenderForEndpoint",
-            detectionSource="customDetection",
+            detectionSource=_MDE_DETECTION_SOURCE_MAP.get(
+                mde_alert.detectionSource, "unknown"),
+            investigationState=_MDE_INVESTIGATION_STATE_MAP.get(
+                mde_alert.investigationState, "unknown"),
             title=mde_alert.title,
             description=mde_alert.description,
             category=mde_alert.category,
@@ -241,16 +275,24 @@ def seed_graph_security(fake: Faker) -> None:
         incident_number = i + 1
         incident_id = str(incident_number)
         alert_ids = [a.id for a in group]
-        categories = {a.category for a in group if a.category}
-        category_str = next(iter(categories)) if categories else "SuspiciousActivity"
+        # The category the incident is named after is the one most of its
+        # alerts share, ties going to the first alert's. This took
+        # `next(iter(<set>))`, and a set of strings iterates in an order that
+        # depends on the per-process hash salt: the same seed named a third
+        # of the incidents differently on every restart.
+        categories = Counter(a.category for a in group if a.category)
+        category_str = (
+            categories.most_common(1)[0][0] if categories else "SuspiciousActivity"
+        )
 
+        status, classification, determination = _incident_state(group)
         incident = GraphSecurityIncident(
             id=incident_id,
             displayName=f"Multi-stage attack involving {category_str}",
             severity=max_sev,
-            status="active",
-            classification=None,
-            determination=None,
+            status=status,
+            classification=classification,
+            determination=determination,
             assignedTo=None,
             # An incident spans the alerts it groups: it began when the
             # first of them did and was last touched when the last of them

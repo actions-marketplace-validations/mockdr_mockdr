@@ -178,6 +178,17 @@ probes:
       - $.data[*].timeline_id
       - $.data[*].timeline_title
       - $.data[*].execution_summary
+      # And the same for `index`. A query rule carries one when it was
+      # created with an index pattern and omits it when it relies on the
+      # space's defaults or a data view — measured on 8.15, where all nine
+      # rules this install holds are `immutable: false, rule_source:
+      # internal`, exactly like the mock's, and carry neither `index` nor
+      # `data_view_id`. The mock's own rules are seeded with one, so it
+      # answers truthfully for them. Which rules an install happens to hold
+      # is not what this endpoint is being measured on; the field's shape is
+      # pinned by the vendored spec in field drift instead.
+      - $.data[*].index
+      - $.data[*].index[*]
 
   - id: kbn-rules-patch-no-identifier
     endpoint: kibana
@@ -1128,7 +1139,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"size": 20, "sort": [{"name": "asc"}], "_source": ["name"], "query": {"range": {"@timestamp": {"gte": "2026-08-03T00:00:00.000Z||-1d"}}}}'
+      content: '{"size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"], "query": {"range": {"@timestamp": {"gte": "2026-08-03T00:00:00.000Z||-1d"}}}}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -1141,7 +1152,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"size": 20, "sort": [{"name": "asc"}], "_source": ["name"], "query": {"range": {"@timestamp": {"gte": "2026-08-03T09:00:00.000Z||/d"}}}}'
+      content: '{"size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"], "query": {"range": {"@timestamp": {"gte": "2026-08-03T09:00:00.000Z||/d"}}}}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -1154,7 +1165,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"size": 20, "sort": [{"name": "asc"}], "_source": ["name"], "query": {"range": {"@timestamp": {"lt": "2026-08-03T09:00:00.000Z||/d"}}}}'
+      content: '{"size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"], "query": {"range": {"@timestamp": {"lt": "2026-08-03T09:00:00.000Z||/d"}}}}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -1167,7 +1178,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"size": 20, "sort": [{"name": "asc"}], "_source": ["name"], "query": {"range": {"@timestamp": {"lte": "2026-08-03T09:00:00.000Z||/d"}}}}'
+      content: '{"size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"], "query": {"range": {"@timestamp": {"lte": "2026-08-03T09:00:00.000Z||/d"}}}}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -1180,7 +1191,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"size": 20, "sort": [{"name": "asc"}], "_source": ["name"], "query": {"query_string": {"query": "@timestamp:[2026-08-02T00:00:00.000Z TO 2026-08-11T00:00:00.000Z]"}}}'
+      content: '{"size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"], "query": {"query_string": {"query": "@timestamp:[2026-08-02T00:00:00.000Z TO 2026-08-11T00:00:00.000Z]"}}}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -1193,7 +1204,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"size": 20, "sort": [{"name": "asc"}], "_source": ["name"], "query": {"query_string": {"query": "host:srv-2"}}}'
+      content: '{"size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"], "query": {"query_string": {"query": "host:srv-2"}}}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2207,7 +2218,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"prefix": {"host": "srv-"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"prefix": {"host": "srv-"}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2220,7 +2231,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"prefix": {"message": "log"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"prefix": {"message": "log"}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2233,7 +2244,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"regexp": {"host": "srv"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"regexp": {"host": "srv"}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2246,7 +2257,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"regexp": {"host": "srv-[0-9]"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"regexp": {"host": "srv-[0-9]"}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2259,7 +2270,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"regexp": {"message": "login"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"regexp": {"message": "login"}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2272,7 +2283,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"wildcard": {"host": "SRV-*"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"wildcard": {"host": "SRV-*"}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2285,7 +2296,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"wildcard": {"host": {"value": "SRV-*", "case_insensitive": true}}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"wildcard": {"host": {"value": "SRV-*", "case_insensitive": true}}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2298,7 +2309,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"fuzzy": {"host": {"value": "srx"}}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"fuzzy": {"host": {"value": "srx"}}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2311,7 +2322,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"fuzzy": {"host": {"value": "srv-9", "fuzziness": 1}}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"fuzzy": {"host": {"value": "srv-9", "fuzziness": 1}}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2324,7 +2335,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"ids": {"values": ["a", "c"]}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"ids": {"values": ["a", "c"]}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2337,7 +2348,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"multi_match": {"query": "login", "fields": ["message", "host"]}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"multi_match": {"query": "login", "fields": ["message", "host"]}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2350,7 +2361,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"multi_match": {"query": "failed login", "fields": ["message"], "type": "phrase"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"multi_match": {"query": "failed login", "fields": ["message"], "type": "phrase"}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2363,7 +2374,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"simple_query_string": {"query": "login | malware", "fields": ["message"]}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"simple_query_string": {"query": "login | malware", "fields": ["message"]}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2376,7 +2387,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"simple_query_string": {"query": "login -alice", "fields": ["message"]}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"simple_query_string": {"query": "login -alice", "fields": ["message"]}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2389,7 +2400,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"match_phrase_prefix": {"message": "failed log"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"match_phrase_prefix": {"message": "failed log"}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2402,7 +2413,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"match_bool_prefix": {"message": "log"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"match_bool_prefix": {"message": "log"}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2415,7 +2426,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"match": {"message": {"query": "login failed malware", "minimum_should_match": "70%"}}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"match": {"message": {"query": "login failed malware", "minimum_should_match": "70%"}}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2428,7 +2439,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"constant_score": {"filter": {"term": {"host": "srv-1"}}}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"constant_score": {"filter": {"term": {"host": "srv-1"}}}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2441,7 +2452,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"dis_max": {"queries": [{"term": {"host": "srv-1"}}, {"term": {"host": "srv-2"}}]}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"dis_max": {"queries": [{"term": {"host": "srv-1"}}, {"term": {"host": "srv-2"}}]}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2454,7 +2465,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"terms_set": {"tags": {"terms": ["auth", "linux"], "minimum_should_match_script": {"source": "2"}}}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"terms_set": {"tags": {"terms": ["auth", "linux"], "minimum_should_match_script": {"source": "2"}}}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2467,7 +2478,7 @@ probes:
     request:
       method: POST
       path: /${seed_index}/_search
-      content: '{"query": {"exists": {"field": "tags"}}, "size": 20, "sort": [{"name": "asc"}], "_source": ["name"]}'
+      content: '{"query": {"exists": {"field": "tags"}}, "size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"]}'
       headers: {Content-Type: application/json}
       auth: basic
 
@@ -2895,10 +2906,26 @@ probes:
     endpoint: kibana
     why: >
       The console proxy needs a path, and says so the way its schema does.
+      With `kbn-xsrf`: without it the post-auth xsrf handler answers first,
+      on both sides, and the schema is never reached — the two 400s only
+      differ in `message`, which is not compared.
     request:
       method: POST
       path: /api/console/proxy
       query: {method: 'GET'}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-console-proxy-without-xsrf
+    endpoint: kibana
+    why: >
+      The proxy route sets no `xsrfRequired: false` (console plugin at
+      v8.15.0) and the default allowlist is empty, so it needs the header.
+      mockdr served it without.
+    request:
+      method: POST
+      path: /api/console/proxy
+      query: {method: 'GET', path: '/_cluster/health'}
       auth: basic
 
   - id: es-cat-indices-text
@@ -3473,6 +3500,27 @@ probes:
       The existence question itself: 404 for an index that is not there.
     request:
       method: HEAD
+      path: /zzz-no-such-index
+      auth: basic
+
+  - id: es-delete-missing-index-ignore-unavailable
+    endpoint: search
+    why: >
+      elasticsearch-py's "delete it if it is there",
+      indices.delete(index=..., ignore_unavailable=True). The docs say the
+      flag stops a missing index being an error; mockdr accepted it and
+      answered 404 anyway (found by the SDK smoke test).
+    request:
+      method: DELETE
+      path: /zzz-no-such-index
+      query: {ignore_unavailable: "true"}
+      auth: basic
+
+  - id: es-delete-missing-index
+    endpoint: search
+    why: And without the flag, the 404 it was before.
+    request:
+      method: DELETE
       path: /zzz-no-such-index
       auth: basic
 
@@ -5058,4 +5106,208 @@ probes:
       method: POST
       path: /api/detection_engine/signals/assignees
       json: {ids: ["probe-alert"], assignees: {add: "analyst", remove: []}}
+      auth: basic
+
+  # ── Bulk as the 8.x clients send it ─────────────────────────────────────
+  - id: es-bulk-under-an-index-with-the-vendor-ndjson-type
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      What elasticsearch-py 8.x sends: the vendor ndjson type with
+      `compatible-with=8` on both headers, to `/{index}/_bulk`, whose path
+      names the index for an action without one. mockdr refused the type
+      with a 406, had no route for the path, and called a delete of nothing
+      an error. Only deletes of absent ids, so the seeded index is untouched.
+    request:
+      method: POST
+      path: /${seed_index}/_bulk
+      content: |
+        {"delete":{"_id":"zzz-never-there-1"}}
+        {"delete":{"_index":"${seed_index}","_id":"zzz-never-there-2"}}
+      headers:
+        Content-Type: "application/vnd.elasticsearch+x-ndjson; compatible-with=8"
+        Accept: "application/vnd.elasticsearch+json; compatible-with=8"
+      auth: basic
+    ignore_paths:
+      - $.took
+
+  - id: es-bulk-with-no-index-anywhere
+    endpoint: search
+    why: >
+      An action that names no index on a path that names none either:
+      `BulkRequest.validate()` refuses the whole request, one line per action.
+    request:
+      method: POST
+      path: /_bulk
+      content: |
+        {"delete":{"_id":"zzz-a"}}
+        {"delete":{}}
+      headers: {Content-Type: application/x-ndjson}
+      auth: basic
+
+  - id: es-compatible-with-nine
+    endpoint: search
+    why: >
+      A 9.x client against an 8.x cluster. RestCompatibleVersionHelper serves
+      7 and 8 only; mockdr never read the parameter. The outer reason lists
+      the two headers from a `Set.of`, whose order the JVM does not fix, so
+      only the cause underneath is compared.
+    request:
+      method: GET
+      path: /_cluster/health
+      headers: {Accept: "application/vnd.elasticsearch+json; compatible-with=9"}
+      auth: basic
+    ignore_paths:
+      - $.error.reason
+      - $.error.root_cause[*].reason
+
+  # ── Query DSL over the keyword array, and the bool forms ────────────────
+  - id: es-seeded-term-on-an-array
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      `tags` is a keyword array; a term matches when any element does. mockdr
+      compared the whole list and matched nothing.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"], "query": {"term": {"tags": "linux"}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-terms-on-an-array
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: The same for `terms`.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"], "query": {"terms": {"tags": ["edr"]}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-bool-object-arms-and-string-minimum
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      An arm written as one object, and `minimum_should_match` as a string:
+      the first was refused and the second was a 500.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"], "query": {"bool": {"filter": {"exists": {"field": "host"}}, "should": [{"term": {"host": "srv-1"}}, {"term": {"tags": "linux"}}, {"term": {"tags": "auth"}}], "minimum_should_match": "2"}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-bool-conditional-minimum
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: The conditional form `2<-25%`, Lucene's calculateMinShouldMatch.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 20, "sort": [{"name": "asc"}, {"sev": "asc"}], "_source": ["name"], "query": {"bool": {"should": [{"term": {"host": "srv-1"}}, {"term": {"tags": "linux"}}, {"term": {"tags": "auth"}}], "minimum_should_match": "2<-25%"}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-agg-terms-count-ascending
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      `order` on a terms aggregation was ignored; every answer was
+      `_count desc`.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "aggs": {"by_host": {"terms": {"field": "host", "order": {"_count": "asc"}}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-agg-terms-key-descending
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: Ordered by key.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "aggs": {"by_host": {"terms": {"field": "host", "order": {"_key": "desc"}}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-agg-terms-by-a-metric
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: Ordered by a metric sub-aggregation.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "aggs": {"by_host": {"terms": {"field": "host", "order": {"top": "desc"}}, "aggs": {"top": {"max": {"field": "sev"}}}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  - id: es-seeded-agg-counts-over-an-array
+    endpoint: search
+    needs_seed: true
+    compare: values
+    why: >
+      `value_count` counts values and `cardinality` distinct values; an
+      array was one value to both.
+    request:
+      method: POST
+      path: /${seed_index}/_search
+      content: '{"size": 0, "aggs": {"n": {"value_count": {"field": "tags"}}, "d": {"cardinality": {"field": "tags"}}}}'
+      headers: {Content-Type: application/json}
+      auth: basic
+
+  # ── Kibana: xsrf, the space prefix, kbn-version ─────────────────────────
+  - id: kbn-signals-search-without-xsrf
+    endpoint: kibana
+    why: >
+      signals/search does not opt out of the xsrf check; mockdr served it
+      without the header.
+    request:
+      method: POST
+      path: /api/detection_engine/signals/search
+      json: {size: 1}
+      auth: basic
+
+  - id: kbn-signals-search-only-dropped-members
+    endpoint: kibana
+    why: >
+      `from` is not among the members the route passes on, so a body of
+      only `from` is as empty as `{}`.
+    request:
+      method: POST
+      path: /api/detection_engine/signals/search
+      json: {from: 5}
+      headers: {kbn-xsrf: "true"}
+      auth: basic
+
+  - id: kbn-default-space-prefix
+    endpoint: kibana
+    why: >
+      Every API is served under `/s/{space}/` too, the default space
+      included. mockdr answered 404.
+    request:
+      method: GET
+      path: /s/default/api/spaces/space/default
+      auth: basic
+
+  - id: kbn-version-that-is-not-this-kibanas
+    endpoint: kibana
+    why: >
+      A stale browser build's `kbn-version` is refused on every verb, with
+      the expected and received versions as attributes. mockdr took any value.
+    request:
+      method: GET
+      path: /api/spaces/space
+      headers: {kbn-version: "8.0.0"}
       auth: basic

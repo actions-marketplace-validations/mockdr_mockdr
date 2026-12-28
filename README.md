@@ -42,6 +42,7 @@ SOAR playbooks, SIEM connectors, and automation scripts point at mockdr without 
 
 ### One command (no Docker)
 
+<!-- doc-examples: skip starts the dev servers; checked by following the quick start from a clean clone -->
 ```bash
 ./start.sh
 ```
@@ -52,6 +53,7 @@ SOAR playbooks, SIEM connectors, and automation scripts point at mockdr without 
 
 ### Docker
 
+<!-- doc-examples: skip needs Docker -->
 ```bash
 docker-compose up --build
 ```
@@ -69,6 +71,7 @@ Free tier -- no credit card required. Deploys the Docker image with default seed
 
 ### Manual
 
+<!-- doc-examples: skip installs dependencies; checked by following the quick start from a clean clone -->
 ```bash
 # Backend
 cd backend
@@ -123,7 +126,9 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8001/cs/devices/queries/
 
 ### Microsoft Defender for Endpoint
 
-OAuth2 client credentials flow. POST to `/mde/oauth2/v2.0/token` with `client_id`, `client_secret`, and `grant_type=client_credentials`. The tenant-scoped URL real Entra uses — `/mde/{tenant}/oauth2/v2.0/token`, with tenant `a1b2c3d4-e5f6-7890-abcd-ef1234567890` or the verified domain `acmecorp.onmicrosoft.com` — is accepted too, so MSAL-shaped clients work unchanged. The same applies to `/graph` and `/sentinel`; see the [Graph integration guide](docs/graph-integration-guide.md) for tenant validation and `MOCKDR_STRICT_TENANT`.
+OAuth2 client credentials flow. POST to `/mde/oauth2/v2.0/token` with `client_id`, `client_secret`, `grant_type=client_credentials` and `scope=https://api.securitycenter.microsoft.com/.default` — Entra requires the scope on this grant, and a request without it is answered `400 invalid_request`. The tenant-scoped URL real Entra uses — `/mde/{tenant}/oauth2/v2.0/token`, with tenant `a1b2c3d4-e5f6-7890-abcd-ef1234567890` or the verified domain `acmecorp.onmicrosoft.com` — is accepted too, so MSAL-shaped clients work unchanged. The same applies to `/graph` and `/sentinel`; see the [Graph integration guide](docs/graph-integration-guide.md) for tenant validation and `MOCKDR_STRICT_TENANT`.
+
+On all three Microsoft mounts the access token is a signed JWT with the claims of an Entra app-only v1.0 token — `aud`, `iss`, `exp` matching `expires_in`, `tid`, `appid`, `oid`/`sub`, `idtyp: "app"`, and `roles` listing the client's application permissions (`Machine.Isolate`, `Alert.ReadWrite.All`, … for the Defender analyst) — and the discovery document's `jwks_uri` serves the key that verifies it. The key is generated per process and never exported; the token store, not the signature, still decides acceptance. Claims, the roles each seeded client carries, and the key's lifetime: [The access token](docs/graph-integration-guide.md#the-access-token).
 
 | Role    | Client ID                 | Client Secret             |
 | ------- | ------------------------- | ------------------------- |
@@ -134,6 +139,7 @@ OAuth2 client credentials flow. POST to `/mde/oauth2/v2.0/token` with `client_id
 ```bash
 TOKEN=$(curl -s -X POST http://localhost:8001/mde/oauth2/v2.0/token \
   -d "client_id=mde-mock-admin-client&client_secret=mde-mock-admin-secret&grant_type=client_credentials" \
+  -d "scope=https://api.securitycenter.microsoft.com/.default" \
   | jq -r .access_token)
 
 curl -H "Authorization: Bearer $TOKEN" http://localhost:8001/mde/api/machines
@@ -209,7 +215,7 @@ curl -X POST http://localhost:8001/xdr/public_api/v1/incidents/get_incidents/ \
 
 Supports **Basic Auth**, a **session key** from login (`Authorization: Splunk <key>`, or `Bearer <key>` in the JWT scheme), and **HEC Tokens** (`Authorization: Splunk <token>`) for HTTP Event Collector endpoints.
 
-Like splunkd, responses are Atom XML unless you ask for JSON with `output_mode=json` — the Splunk SDKs always do. HEC is exempt and always answers JSON.
+Like splunkd, responses are Atom XML unless you ask for JSON with `output_mode=json`. splunklib asks for JSON only where you pass it (search results, typically) and reads entities and collections as Atom, so both forms matter. HEC is exempt and always answers JSON.
 
 **Basic Auth users:**
 
@@ -239,7 +245,7 @@ curl -H "Authorization: Splunk $SESSION" \
 
 ### Microsoft Sentinel
 
-OAuth2 client credentials flow. POST to `/sentinel/oauth2/v2.0/token` with `client_id` + `client_secret` to receive a Bearer token.
+OAuth2 client credentials flow. POST to `/sentinel/oauth2/v2.0/token` with `client_id`, `client_secret`, `grant_type=client_credentials` and a `scope` to receive a Bearer token. The scope names the API the token is for, and each API takes only its own: `https://management.azure.com/.default` for the management plane, `https://api.loganalytics.io/.default` for the Log Analytics query endpoint. See the [Sentinel integration guide](docs/sentinel-integration-guide.md).
 
 | Client ID                 | Client Secret                 |
 | ------------------------- | ----------------------------- |
@@ -250,6 +256,7 @@ Management-plane requests require `?api-version=`, exactly as Azure Resource Man
 ```bash
 TOKEN=$(curl -s -X POST http://localhost:8001/sentinel/oauth2/v2.0/token \
   -d "client_id=sentinel-mock-client-id&client_secret=sentinel-mock-client-secret" \
+  -d "grant_type=client_credentials&scope=https://management.azure.com/.default" \
   | jq -r .access_token)
 
 WS=/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/mockdr-rg
@@ -262,7 +269,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 ### Microsoft Graph API
 
-OAuth2 client credentials flow with **plan-based feature gating**. POST to `/graph/oauth2/v2.0/token` with `client_id`, `client_secret`, and `grant_type=client_credentials`.
+OAuth2 client credentials flow with **plan-based feature gating**. POST to `/graph/oauth2/v2.0/token` with `client_id`, `client_secret`, `grant_type=client_credentials` and `scope=https://graph.microsoft.com/.default`.
 
 | Role | Client ID | Client Secret | Plan |
 |---|---|---|---|
@@ -288,7 +295,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 # Plan gating: Plan 1 gets 403 on advanced hunting
 P1_TOKEN=$(curl -s -X POST http://localhost:8001/graph/oauth2/v2.0/token \
-  -d "client_id=graph-mock-p1-client&client_secret=graph-mock-p1-secret&grant_type=client_credentials" \
+  -d "client_id=graph-mock-p1-client&client_secret=graph-mock-p1-secret&grant_type=client_credentials&scope=https://graph.microsoft.com/.default" \
   | jq -r .access_token)
 curl -X POST -H "Authorization: Bearer $P1_TOKEN" -H "Content-Type: application/json" \
   -d '{"Query":"DeviceProcessEvents | take 5"}' \
@@ -308,6 +315,65 @@ curl -X POST -H "Authorization: Bearer $P1_TOKEN" -H "Content-Type: application/
 | Intune Device Management | ❌ | ✅ | ✅ |
 | Attack Simulation | ❌ | ✅ | ❌ |
 
+## Pointing the vendor SDKs at mockdr
+
+Every SDK below is driven end to end against the mock by
+[`scripts/sdk_smoke.py`](scripts/sdk_smoke.py), a release check; the settings
+are the ones it uses. `<mock>` is scheme, host and port, e.g.
+`https://127.0.0.1:8001`.
+
+| SDK | Setting |
+| --- | --- |
+| **falconpy** | `OAuth2(client_id=..., client_secret=..., base_url="<mock>/cs")`, then `Hosts(auth_object=auth)` etc.; `ssl_verify=` takes a CA file. |
+| **msgraph-sdk** | An azure-identity credential (below), `GraphServiceClient(credentials=cred, scopes=["https://graph.microsoft.com/.default"])`, then `client.request_adapter.base_url = "<mock>/graph/v1.0"`. |
+| **azure-identity / MSAL** | `ClientSecretCredential(tenant, id, secret, authority="<mock>/graph", disable_instance_discovery=True)` (or `/mde`, `/sentinel`); MSAL: `authority="<mock>/graph/<tenant>", instance_discovery=False`. **Requires https** — see below. |
+| **azure-mgmt-securityinsight** | `SecurityInsights(cred, subscription, base_url="<mock>/sentinel", credential_scopes=["https://management.azure.com/.default"])`. |
+| **azure-monitor-query** | `LogsQueryClient(cred, endpoint="<mock>/sentinel", audience="https://api.loganalytics.io")`. Not `.../sentinel/v1`: the client strips the whole path from an endpoint ending in `/v1`. |
+| **elasticsearch-py** | `Elasticsearch("<mock>/elastic", basic_auth=(...), ca_certs=...)` — the 8.x client; a 9.x client asks for `compatible-with=9`, which an 8.15 cluster refuses. |
+| **splunklib** | It has no path prefix, so give it a handler that adds `/splunk` (below). |
+| **Kibana** (no SDK) | `requests` with Basic auth and `kbn-xsrf: true` on writes. |
+| **XSOAR SentinelOne v2 / Cortex XDR IR** | Server URL `<mock>` and `<mock>/xdr` respectively. |
+
+```python
+import ssl
+from urllib.parse import urlsplit, urlunsplit
+import splunklib.binding as binding
+import splunklib.client as client
+
+def prefixed(prefix, **kwargs):
+    base = binding.handler(**kwargs)   # e.g. context=ssl.create_default_context(cafile=...)
+    def request(url, message, **kw):
+        parts = urlsplit(url)
+        return base(urlunsplit(parts._replace(path=prefix + parts.path)), message, **kw)
+    return request
+
+service = client.connect(scheme="https", host="127.0.0.1", port=8001,
+                         username="admin", password="mockdr-admin",
+                         handler=prefixed("/splunk", context=ssl.create_default_context(cafile="mock.crt")))
+```
+
+### TLS, which the Azure SDKs insist on
+
+azure-identity refuses an http authority ("The value must be a TLS protected
+(https) URL"), MSAL refuses to build one, and azure-core's bearer-token policy
+will not send a token over http — so Graph, Defender and Sentinel cannot be
+reached through the Microsoft SDKs on a plain-http mock. uvicorn serves TLS
+itself:
+
+<!-- doc-examples: skip creates a certificate and starts a TLS server; exercised by scripts/sdk_smoke.py before a release -->
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=127.0.0.1 \
+  -addext subjectAltName=IP:127.0.0.1,DNS:localhost -keyout mock.key -out mock.crt
+cd backend && .venv/bin/uvicorn main:app --port 8001 --no-server-header \
+  --ssl-keyfile ../mock.key --ssl-certfile ../mock.crt
+```
+
+and the client trusts `mock.crt`: `REQUESTS_CA_BUNDLE` (requests, azure-core)
+and `SSL_CERT_FILE` (httpx — msgraph — and aiohttp — azure-identity's async
+credential) cover all of them, or each SDK's own option (`ca_certs`,
+`ssl_verify`, an `ssl.SSLContext`). Every other vendor works over http or https
+alike.
+
 ## Behaviour that will surprise you
 
 Two things this mock does are faithful to the products and unlike most
@@ -318,13 +384,13 @@ pass.
 ### A write to Elasticsearch is not searchable until a refresh
 
 ```bash
-curl -u elastic:mock-elastic-password -XPOST localhost:5001/elastic/my-index/_doc/1 \
+curl -u elastic:mock-elastic-password -XPOST localhost:8001/elastic/my-index/_doc/1 \
      -H 'Content-Type: application/json' -d '{"a":1}'
-curl -u elastic:mock-elastic-password localhost:5001/elastic/my-index/_search
+curl -u elastic:mock-elastic-password localhost:8001/elastic/my-index/_search
 # hits.total.value: 0
 
-curl -u elastic:mock-elastic-password -XPOST localhost:5001/elastic/my-index/_refresh
-curl -u elastic:mock-elastic-password localhost:5001/elastic/my-index/_search
+curl -u elastic:mock-elastic-password -XPOST localhost:8001/elastic/my-index/_refresh
+curl -u elastic:mock-elastic-password localhost:8001/elastic/my-index/_search
 # hits.total.value: 1
 ```
 
@@ -341,13 +407,15 @@ A filter the vendor documents as `integer`, `boolean` or a timestamp is
 checked before it is applied:
 
 ```bash
+TOKEN=admin-token-0000-0000-000000000001
+
 # 400, in SentinelOne's own validation envelope
 curl -H "Authorization: ApiToken $TOKEN" \
-     'localhost:5001/web/api/v2.1/agents?coreCount__lt=abc'
+     'localhost:8001/web/api/v2.1/agents?coreCount__lt=abc'
 curl -H "Authorization: ApiToken $TOKEN" \
-     'localhost:5001/web/api/v2.1/threats?resolved=maybe'
+     'localhost:8001/web/api/v2.1/threats?resolved=maybe'
 curl -H "Authorization: ApiToken $TOKEN" \
-     'localhost:5001/web/api/v2.1/agents?createdAt__gte=not-a-date'
+     'localhost:8001/web/api/v2.1/agents?createdAt__gte=not-a-date'
 ```
 
 Earlier releases answered `200` to all three and quietly ignored the filter,
@@ -359,6 +427,50 @@ epoch milliseconds a dated `__between` documents.
 
 If you are upgrading from 2.3.x and a request that used to succeed now
 answers `400`, read the `detail`: it names the parameter and what it wanted.
+
+### A long-running instance
+
+Tests meet a seed seconds old; an integration or the public demo meets one
+hours or days old. What the products hand out per request, they forget on
+their own schedule, and so does the mock — whether or not anyone asks again:
+
+| What | Forgotten | Source |
+| --- | --- | --- |
+| Splunk search job | `ttl` (600 s, a week after `save`) after it completed or was last read | limits.conf `[search] ttl` |
+| Splunk session key | after an hour unused (`SPLUNK_SESSION_TTL_SECONDS`) | server.conf `sessionTimeout` |
+| HEC ack id / ack channel | once answered `true` / after 600 s idle | HEC indexer acknowledgment; inputs.conf `maxIdleTime` |
+| Elasticsearch scroll / point in time | its `scroll` / `keep_alive` after its last use | "Paginate search results" |
+| Elasticsearch token pair | access token refused after 20 min, refresh after 24 h, both deleted after 24 h | `TokenService`, `ExpiredTokenRemover` |
+| Falcon, Defender, Graph, Sentinel token | refused at `expires_in`; deleted a day later | the token's own expiry |
+
+The server sweeps every minute; `/_dev/reset` sweeps before it carries
+issued credentials over. A client that relies on a token, job or scroll
+outliving what the product allows will see the product's refusal here too.
+
+An action settles on the device's time, too: a containment, isolation,
+connect/disconnect, Defender or Elastic response action completes about a
+second after it was asked for, whoever reads it and whenever — so Splunk,
+searched without ever asking the vendor's own API, shows the settled state,
+dated when it settled.
+
+**The seed ages.** Every seeded record is dated relative to the moment it was
+seeded, and stays where it was put: same seed, same clock, same answer. A
+tenant's data ages too — but a real tenant keeps receiving new data, and the
+mock does not. Measured with the clock moved forward:
+
+| Instance age | What a client sees |
+| --- | --- |
+| 1 day | Splunk `earliest=-24h` counts 0 of 170 events; Falcon `last_seen:>'now-1d'` 0 hosts |
+| 7 days | every 7-day window is empty (Splunk, Falcon alerts) |
+| 31 days | Graph and Defender hunting's default 30-day `Timespan` returns no rows |
+| 181 days | the seeded SentinelOne API tokens (180 days) have expired: every S1 call is `401` |
+
+`POST /_dev/reset` re-dates everything to now. For an instance that has to
+keep looking current — a shared demo, a long-lived staging mock — set
+`MOCKDR_RESEED_INTERVAL` (e.g. `12h`, as `render.yaml` does) and the server
+does that reset on a schedule. It is the same reset: issued tokens and
+sessions survive, what clients wrote does not, and a request served during
+it sees the old data set or the new one, never half of each.
 
 ## API Coverage
 
@@ -373,7 +485,7 @@ answers `400`, read the `detail`: it names the parameter and what it wanted.
 | Accounts        | List, get, create, update                                                                                                                     |
 | Sites           | List, get, create, update, delete, reactivate, expire-now                                                                                     |
 | Groups          | List, get, create, update, delete, move-agents                                                                                                |
-| Policies        | Get, update (scoped by siteId or groupId)                                                                                                     |
+| Policies        | Get, update — tenant, account, site or group (`/tenant/policy`, `/sites/{id}/policy`, …)                                                       |
 | Exclusions      | List, create, delete (single + bulk)                                                                                                          |
 | Blocklist       | List, create, delete (single + bulk)                                                                                                          |
 | Firewall Rules  | List, create, update, delete                                                                                                                  |
@@ -383,7 +495,7 @@ answers `400`, read the `detail`: it names the parameter and what it wanted.
 | Users           | List, get, create, update, delete (single + bulk), generate-api-token, token-details, login-by-token                                          |
 | Hashes          | Verdict lookup (checks blocklist)                                                                                                             |
 | Activities      | List, types                                                                                                                                   |
-| Webhooks        | List, get, create, delete, test fire                                                                                                          |
+| Webhooks        | List, get, create, delete, test fire — mockdr's own, under `/_dev/webhooks` (the 2.1 API reference has no webhook routes)                  |
 | System          | Status (public), info, configuration                                                                                                          |
 
 ### CrowdStrike Falcon (prefix: `/cs`)
@@ -491,7 +603,7 @@ Time modifiers (`earliest=-24h@h latest=now`) and the `` `notable` `` macro are 
 # Run a one-shot search
 curl -u admin:mockdr-admin -X POST \
   "http://localhost:8001/splunk/services/search/jobs/export" \
-  -d 'search=search index=sentinelone sourcetype=sentinelone:channel:threats | stats count by classification | sort -count' \
+  -d 'search=search index=sentinelone sourcetype=sentinelone:channel:threats | stats count by threatInfo.classification | sort -count' \
   -d 'output_mode=json'
 ```
 
@@ -499,13 +611,19 @@ curl -u admin:mockdr-admin -X POST \
 
 `POST /mde/api/advancedqueries/run` evaluates the query against tables projected from the same seeded data the REST endpoints serve, so a hunting result cannot contradict `/api/machines` or `/api/alerts`.
 
-Tables: `DeviceInfo`, `AlertInfo`, `AlertEvidence`, `DeviceTvmSoftwareInventory`, `DeviceTvmSoftwareVulnerabilities`.
+Tables: `DeviceInfo`, `DeviceNetworkEvents`, `AlertInfo`, `AlertEvidence`, `DeviceTvmSoftwareInventory`, `DeviceTvmSoftwareVulnerabilities`.
 
-Operators: `where`, `project`, `project-away`, `extend`, `summarize ... by`, `order by`, `take`/`limit`, `top`, `distinct`, `count` — with `==`, `!=`, `<`, `>`, `contains`, `startswith`, `endswith`, `has`, `in`, `matches regex`, combined with `and`/`or`/`not`.
+Operators: `where`, `project`, `project-away`, `extend`, `summarize ... by`, `order by`, `take`/`limit`, `top`, `distinct`, `count` — with `==`, `!=`, `<`, `>`, `contains`, `startswith`, `endswith`, `has`, `in`, `matches regex`, combined with `and`/`or`/`not`; time via `ago(7d)`, `now()` and `datetime(2026-10-01)`.
 
 ```bash
+TOKEN=$(curl -s -X POST http://localhost:8001/mde/oauth2/v2.0/token \
+  -d "client_id=mde-mock-admin-client&client_secret=mde-mock-admin-secret&grant_type=client_credentials" \
+  -d "scope=https://api.securitycenter.microsoft.com/.default" \
+  | jq -r .access_token)
+
 curl -H "Authorization: Bearer $TOKEN" -X POST \
   "http://localhost:8001/mde/api/advancedqueries/run" \
+  -H "Content-Type: application/json" \
   -d '{"Query":"DeviceInfo | where OSPlatform == \"Windows10\" | summarize Devices=count() by HealthStatus | order by Devices desc"}'
 ```
 
@@ -563,7 +681,7 @@ A query naming a table that does not exist, or an operator the engine does not i
 
 ## Seed Data
 
-Deterministic seed (`random.seed(42)` + `Faker.seed(42)`) -- same data every cold start. Reset at any time via the DEV panel or `POST /_dev/reset`.
+Deterministic seed (`random.seed(42)` + `Faker.seed(42)`) -- same data every cold start. Reset at any time via the DEV panel or `POST /web/api/v2.1/_dev/reset` (see [DEV Endpoints](#dev-endpoints)).
 
 ### SentinelOne
 
@@ -639,17 +757,22 @@ All five EDR vendor data sets are **replayed into Splunk indexes** with realisti
 
 #### Training Examples
 
-```bash
+Events keep each product's own field names, flattened with dots the way
+Splunk's JSON extraction names them — `threatInfo.classification`,
+`event.Severity` — and a notable's `status` is the numeric code, with the
+label in `status_label`.
+
+```spl
 # List all SentinelOne threats by classification
 search index=sentinelone sourcetype=sentinelone:channel:threats
-  | stats count by classification | sort -count
+  | stats count by threatInfo.classification | sort -count
 
-# Find high-severity CrowdStrike detections
-search index=crowdstrike sourcetype="CrowdStrike:Event:Streams:JSON"
-  | where Severity>=4 | table _time ComputerName DetectName Severity
+# Find high-severity CrowdStrike detections (Severity runs 10-100)
+search index=crowdstrike metadata.eventType=EppDetectionSummaryEvent event.Severity>=70
+  | table _time event.Hostname event.Name event.Severity
 
 # Triage open notable events across all EDR vendors
-search `notable` | where status="New"
+search `notable` status_label="New"
   | table _time rule_name severity src dest owner
 
 # Cross-vendor threat overview
@@ -690,7 +813,9 @@ search index=sentinelone OR index=crowdstrike OR index=msdefender
 
 All data is **in-memory** by default -- mutations survive until server restart or `/_dev/reset`.
 
-**Optional persistence:** set `MOCKDR_PERSIST=/path/to/state.json` to save state across restarts. The server debounces writes (2 s) and uses atomic file replacement to prevent corruption. The snapshot records the version that wrote it; loading one from another release logs which, and a snapshot whose records no longer parse is moved to `state.json.corrupt` and the server seeds fresh rather than serve a hollowed-out store. In Docker the path must be on a writable volume — the compose file runs the container `read_only`.
+**What `/_dev/reset` resets:** every vendor's data back to the seed, HEC acknowledgement ids, the webhook delivery log and fault injection (back to off); a running playbook is cancelled first, so none of its steps lands in the fresh data. What it keeps: OAuth bearer tokens (CrowdStrike, Defender, Graph, Sentinel), Elasticsearch token pairs and Splunk session keys already issued and still live, so an SDK that caches its token (falconpy, MSAL, splunklib, elasticsearch-py) keeps working across a reset between tests — the spent ones are forgotten first, as the housekeeping sweep forgets them (see [A long-running instance](#a-long-running-instance)); and the rate-limit and proxy configuration and the Prometheus counters. A server restart without `MOCKDR_PERSIST` starts with no tokens issued.
+
+**Optional persistence:** set `MOCKDR_PERSIST=/path/to/state.json` to save state across restarts. The server saves once writes have paused for 2 s — and at the latest 30 s after the first unsaved write, so an instance under constant traffic is saved too — to a temporary file that is fsync'd and atomically renamed into place, so a crash leaves the previous snapshot or the new one. The snapshot records the version that wrote it. Loading one from an older release rewrites the values that release spelled differently (2.5's Cortex `isolated`/`unisolated`, SentinelOne `killed`/`quarantined`/`active` mitigation statuses, XQL `completed`) into this release's, and logs how many; a snapshot whose records no longer parse is moved to `state.json.corrupt` and the server seeds fresh rather than serve a hollowed-out store. `MOCKDR_RESEED_INTERVAL` re-seeds a persisted instance too. In Docker the path must be on a writable volume — the compose file runs the container `read_only`.
 
 ## Configuration
 
@@ -700,12 +825,14 @@ All data is **in-memory** by default -- mutations survive until server restart o
 | `SEED_COUNT_THREATS` | 30                                            | S1 threats to seed                                                                                 |
 | `SEED_COUNT_ALERTS`  | 20                                            | S1 alerts to seed                                                                                  |
 | `MOCKDR_PERSIST`     | (none)                                        | File path for JSON state persistence across restarts                                               |
+| `MOCKDR_RESEED_INTERVAL` | (off)                                     | Re-seed this often (`90`, `90s`, `15m`, `12h`, `1d`), exactly as `POST /_dev/reset` does. Seed data is dated from when it was seeded, so a long-running instance ages (one day in, every "last 24 hours" view is empty); set this for a demo or shared instance. Issued tokens survive it; client writes do not. See [A long-running instance](#a-long-running-instance) |
 | `CORS_ORIGINS`       | `http://localhost:3000,http://localhost:8001,http://localhost:5001` | Comma-separated allowed CORS origins                                                               |
 | `MOCKDR_STRICT_TENANT` | `true`                                      | Require the tenant in an Entra token URL (`/{tenant}/oauth2/v2.0/token`) to match the mock tenant; set `false` to accept any tenant |
 | `MOCKDR_SPLUNK_DISPATCH_SECONDS` | `0`                             | How long a Splunk search job takes to reach `DONE`. `0` completes immediately and keeps responses deterministic; set e.g. `5` to make `QUEUED` → `PARSING` → `RUNNING` → `FINALIZING` observable, so a client's `isDone` polling loop is actually exercised |
 | `MOCKDR_SPLUNK_HEC_QUERY_STRING_AUTH` | `false`                 | Whether HEC honours its token as `?token=`, mirroring `inputs.conf`'s `allowQueryStringAuth`. Off by default because that is splunkd's default: a valid token sent this way is refused with `400 {"code": 16}` until the setting is on |
 | `MOCKDR_MAX_BODY_BYTES` | `16777216` (16 MiB)                        | Largest request body accepted; a larger one answers `413` before any byte is read, as a reverse proxy in front of the real products would |
-| `SPLUNK_SESSION_TTL_SECONDS` | `28800`                               | Lifetime of a Splunk session key from `/services/auth/login` |
+| `MOCKDR_PUBLIC`      | `false`                                       | Set `true` on an instance anyone can reach (the Render blueprint does). Refuses the recording proxy, outbound webhooks, `POST /_dev/import`, `POST /_dev/rate-limit` and `POST /_dev/fault-injection` with `403`, and makes no outbound request at all; the mocked APIs, `/_dev/reset` and scenarios work as usual. See [SECURITY.md](SECURITY.md#running-a-shared-or-public-instance) |
+| `SPLUNK_SESSION_TTL_SECONDS` | `3600`                                | How long a Splunk session key from `/services/auth/login` may go unused before it is refused — splunkd's `sessionTimeout`, an idle timeout every use restarts |
 | `ES_ADMIN_PASSWORD`, `ES_ANALYST_PASSWORD`, `ES_VIEWER_PASSWORD` | `mock-elastic-password`, `mock-analyst-password`, `mock-viewer-password` | Passwords of the three Elasticsearch users; the only credentials that can be changed without editing a seeder |
 
 ## Middleware Stack
@@ -717,7 +844,7 @@ Eight ASGI middleware layers run on every request (outermost first):
 | Metrics          | Request timing, status code counters (`GET /metrics`)        |
 | Request Logging  | Structured JSON logs for every request                       |
 | Rate Limit       | Configurable per-minute rate limiting (`/_dev/rate-limit`)   |
-| Security Headers | HSTS, X-Content-Type-Options, CSP, etc.                      |
+| Security Headers | X-Content-Type-Options, X-Frame-Options, Referrer-Policy, Permissions-Policy |
 | Request Audit    | Append to queryable audit log (`/_dev/requests`)             |
 | Tenant Scope     | Non-admin tokens auto-scoped to their account                |
 | Fault Injection  | Artificial latency + random errors (`/_dev/fault-injection`) |
@@ -744,11 +871,20 @@ Floating bug icon (bottom-right corner of the UI):
 
 ## DEV Endpoints
 
-Non-standard endpoints for tooling, test automation, and mock control:
+Non-standard endpoints for tooling, test automation, and mock control. They
+live under the SentinelOne prefix, `/web/api/v2.1` — `POST /_dev/reset` below is
+`POST http://localhost:8001/web/api/v2.1/_dev/reset` — and take the S1 admin
+token; the one exception is `POST /_dev/webhook-sink`, which a webhook sender
+calls without credentials.
+
+```bash
+curl -X POST http://localhost:8001/web/api/v2.1/_dev/reset \
+  -H "Authorization: ApiToken admin-token-0000-0000-000000000001"
+```
 
 | Endpoint                        | Description                                                                         |
 | ------------------------------- | ----------------------------------------------------------------------------------- |
-| `POST /_dev/reset`              | Re-seed all data (all eight vendors)                                                |
+| `POST /_dev/reset`              | Re-seed all data (all eight vendors); issued tokens and sessions stay valid         |
 | `POST /_dev/scenario`           | Trigger a scenario (see [Scenarios](#scenarios) below)                              |
 | `GET /_dev/stats`               | Collection counts                                                                   |
 | `GET /_dev/tokens`              | All valid API tokens                                                                |
@@ -827,6 +963,8 @@ The proxy supports **all eight vendors** with vendor-appropriate authentication:
 | `replay` | Serve from saved recordings (matched by vendor + method + path); fall back to mock if no match |
 
 Dev paths (`/_dev/*`) always bypass the proxy.
+
+**Who can use it.** In `record` mode every request under a configured vendor's prefix is forwarded with *your* upstream credentials attached, whoever sends it — the mock does not check the caller's mock credentials first. Run a recording session on an instance only you can reach (bind to `127.0.0.1`). Upstream and token URLs must be `http(s)`, and link-local and cloud-metadata addresses (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`) are refused, at configuration and again before each request. With `MOCKDR_PUBLIC=true` the proxy cannot be switched on. `GET /_dev/export` leaves upstream secrets out; `MOCKDR_PERSIST` keeps them, so protect that file.
 
 ### Configuration
 
@@ -976,23 +1114,36 @@ frontend/                      # Vue 3 + TypeScript — vue-tsc strict, ESLint z
 
 See [TESTING.md](TESTING.md) for the full test standard.
 
+## Postman and Bruno
+
+`postman/mockdr.postman_collection.json` and the Bruno collection in
+`bruno/mockdr` cover all eight vendors. Each fetches its own tokens and hands
+the ids it lists or creates to the requests after it, so a whole-collection
+run needs only the base URL variables (`s1_base_url`, `cs_base_url`, …,
+default `http://localhost:8001`) and leaves the mock as it found it.
+`scripts/run_collections.py --base-url <mock>` runs both with their CLIs.
+
 ## GitHub Action
 
 Use mockdr as a service in your CI pipeline:
 
 ```yaml
 - uses: mockdr/mockdr@main
+  id: mockdr
   with:
     port: 5001
-    api-token: admin-token-0000-0000-000000000001
 
-- run: pytest --base-url http://localhost:5001
+- run: pytest
+  env:
+    MOCKDR_URL: ${{ steps.mockdr.outputs.base-url }}
+    S1_TOKEN: ${{ steps.mockdr.outputs.api-token }}
 ```
 
-The action starts the server, waits for it to be healthy, and exposes `base-url` and `api-token` outputs. All eight vendor mocks are available on the same port.
+The action starts the server, waits for it to be healthy, and exposes `base-url` (the root) and `api-token` outputs, plus one base URL per vendor: `s1-base-url`, `cs-base-url`, `mde-base-url`, `es-base-url`, `kibana-base-url`, `xdr-base-url`, `splunk-base-url`, `sentinel-base-url` and `graph-base-url`. All eight vendor mocks are available on the same port.
 
 ## Docker
 
+<!-- doc-examples: skip needs Docker -->
 ```bash
 # Build and run
 docker build -t mockdr .

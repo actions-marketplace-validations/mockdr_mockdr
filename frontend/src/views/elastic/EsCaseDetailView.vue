@@ -61,10 +61,16 @@ async function addComment(): Promise<void> {
 async function updateStatus(newStatus: string): Promise<void> {
   if (!caseData.value) return
   try {
-    await esCasesApi.update({
-      cases: [{ id, version: caseData.value.updated_at, status: newStatus }],
+    const updated = await esCasesApi.update({
+      cases: [{ id, version: caseData.value.version, status: newStatus }],
     })
-    caseData.value.status = newStatus
+    // Take the new version back. Kibana answers a list of the cases it
+    // updated, each carrying the version the *next* update must send —
+    // keeping the old one means the second button press is a 409, which is
+    // exactly what happened here.
+    const fresh = updated?.find((c) => c.id === id)
+    caseData.value.status = fresh?.status ?? newStatus
+    if (fresh?.version) caseData.value.version = fresh.version
     error.value = ''
   } catch (e: unknown) {
     error.value = e instanceof Error ? e.message : 'Failed to update case status'
@@ -135,7 +141,7 @@ onMounted(async () => {
             ['Created by', caseData.created_by?.username],
             ['Created', formatTime(caseData.created_at)],
             ['Updated', formatTime(caseData.updated_at)],
-            ['Comments', caseData.total_comment],
+            ['Comments', caseData.totalComment],
           ]" :key="(k as string)" class="flex justify-between gap-2">
             <span class="text-s1-muted">{{ k }}</span>
             <span class="text-s1-text text-right truncate max-w-[60%] font-mono text-xs">{{ v ?? '--' }}</span>

@@ -4,7 +4,945 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [2.8.0] - 2026-10-15
+
+The gaps 2.7.0 left on the table, in the order they cost users the most: the
+conformance harness now compares *values* against the real products at every
+release, the Microsoft mounts issue the JWTs connectors decode, and the SPL
+commands Splunk ES correlation searches are built from exist.
+
+### Upgrading from 2.7
+
+- **Tokens on `/graph`, `/mde` and `/sentinel` are JWTs** (RS256, Entra v1.0
+  app-only claims) instead of opaque strings. Response fields and `expires_in`
+  are unchanged; a client that stored the token as an opaque string is
+  unaffected. The signing key lives for the process — a token persisted across
+  a restart is still accepted but no longer verifies against the new key.
+- **New runtime dependency:** `cryptography==50.0.2`, pinned in
+  `requirements.txt` and `pyproject.toml`.
+- **KQL default column names** follow KQL: `summarize count()` is `count_`
+  (was `count`), `make_set(x)` is `set_x`, `make_list(x)` `list_x`,
+  `take_any(x)` `any_x`; `min`/`max`/`avg` over no numbers are null, not 0.
+- **SPL:** `inputlookup`, `lookup`, `tstats`, `chart`, `append` and `join` run
+  where they used to be refused as unknown commands.
+
+### Added
+
+- **JWT access tokens** with `aud`, `iss`/`idp`, `iat`/`nbf`/`exp`, `tid`,
+  `appid`, `appidacr`, `idtyp`, `oid`/`sub` (a stable per-client service
+  principal id), `uti`, `ver` and a `kid`/`x5t` header. `roles` lists each
+  seeded client's application permissions by the APIs' own names
+  (`SecurityAlert.ReadWrite.All`, `ThreatHunting.Read.All`, `Machine.Isolate`,
+  …); ARM and Log Analytics tokens carry none, as Azure RBAC authorizes them.
+  The discovery document's `jwks_uri` serves the verifying key in Entra's
+  keys-document shape. Connectors that decode `exp`, `tid`, `roles` or `oid`
+  work against the mock as they do against Azure.
+- **Splunk: the SPL commands ES correlation searches are built from.**
+  `lookup`/`inputlookup` resolve names through lookup definitions with
+  transforms.conf's matching defaults; `tstats` reads indexed fields or a CIM
+  data model (`Endpoint.Processes`/`Filesystem`, `Malware`,
+  `Intrusion_Detection`, `Network_Traffic`, `Authentication`) filled from the
+  EDR bridge's events, with `by _time span=`, `fillnull_value`, `prestats` and
+  `nodename`; `chart` pivots with `limit`/`OTHER`/`NULL`; `append` and `join`
+  run subsearches. The CIM macro `drop_dm_object_name(1)` expands, and
+  `rename` takes `*` wildcards. `transaction` and `iplocation` are still
+  refused.
+- **Splunk: lookup definitions and data models over REST** —
+  `data/transforms/lookups` (list, read, create, delete), `data/lookup-table-files`,
+  `datamodel/model`. Seeded: `splunk_xsoar_users`, `incident_review_lookup`,
+  `ip_intel`, `file_intel` (every malicious SentinelOne hash), and
+  `mockdr_assets`/`mockdr_identities` derived from the SentinelOne fleet.
+- **Release tooling:** gitleaks and Trivy run in `ci.sh` where installed (they
+  now are on the release machine); the release checklist requires the
+  conformance harness `--seeded`.
+
+### Fixed
+
+**The conformance harness compared skeletons, not values, at release.** The
+checklist ran it without `--seeded`, so every probe that compares answers
+against the real products — 184 for Elasticsearch, 47 for Splunk — was
+skipped, and "0 findings" from 2.4.0 to 2.7.0 measured shapes only. The
+disabled CI workflow always passed the flag; the checklist that stands in for
+it now requires it. Seeded for the first time, the 231 probes found one
+disagreement, and it was a probe's own: a sort that tied after an earlier
+probe renamed two documents. The 31 seeded searches that sort on `name` now
+break ties on a unique field.
+
+**KQL named an unnamed aggregation `count` where KQL says `count_`**, so a
+Defender hunting query reading `count_` found nothing; `make_set`,
+`make_list` and `take_any` had the same defect, and an empty `max` was 0.
+
+**What real splunkd answered, once the new probes ran seeded** (measured on
+splunkd 10.4.2):
+
+- Creating a KV Store collection answers 201 and the collection's feed, owned
+  by the creating user, instead of 200 `{"name": …}`; a name already taken is
+  409 instead of silently emptying the collection; `field.*` and
+  `accelerated_fields.*` are kept. Deleting answers the feed with no entry,
+  and `Could not find object id=<name>` for a name there is none of.
+- A kvstore lookup definition is `type: kvstore` (was `external`); a definition
+  created over REST is its creator's and offers `move`/`remove`, a shipped one
+  does not; a read by name carries the `fields` block.
+- `inputlookup` of a missing table no longer fails the search: it yields no
+  rows with splunkd's ERROR messages (FATAL only under `strict=true`).
+  `lookup` names the missing source or destination field and the table.
+- tstats columns carry no `groupby_rank`; chart's split columns carry
+  `data_source`, `splitby_field`, `splitby_value` and `splitby_special`; NULL
+  is never folded into OTHER and comes last; a row without chart's row field
+  makes no column; the description follows `rename`, and a later `table`
+  drops it.
+
+### Security
+
+- **The Docker image carried the developer's virtualenv.** `.dockerignore`'s
+  patterns anchored at the context root, so `COPY backend/` brought
+  `backend/.venv` along — 259 MB of dev tools and their dependencies. Trivy,
+  run at release for the first time, found four advisories in them (msgpack
+  GHSA-6v7p-g79w-8964, high; setuptools CVE-2025-47273; urllib3
+  CVE-2026-97687 and CVE-2026-97689), none in anything the mock runs. The
+  image drops from 897 MB to 244 MB and scans clean. Images built from
+  earlier releases carry the same tools; rebuild.
+- The new row-producing SPL commands stop at limits.conf's `maxresultrows`
+  (50,000) — `inputlookup`, `tstats` and `chart` groups, `append`'s `maxout`,
+  `join`'s subsearch. Subsearches nest at most four deep and number at most
+  sixteen per search, `append`/`join` leave at most 100,000 rows, and macro
+  expansion is a single pass.
+- The JWT signing key is never written: not to `MOCKDR_PERSIST`, not to
+  `/_dev/export`.
+
+### Not changed, and why
+
+CrowdStrike tokens stay opaque: no vendor source documents a JWT format or
+claim set for them. `transaction` (too large to get right) and `iplocation`
+(needs a GeoIP database) remain refused. The mock serves no v1.0 discovery or
+keys route. Measured on splunkd and not yet probed, so left for a later
+release: `timechart`'s field metadata (`_time` ranked, `_span`, split-column
+metadata, empty cells as 0) and the `type` splunkd gives evaluated fields.
+
+## [2.7.0] - 2026-10-14
+
+2.6.0 checked the mock against the vendors' documentation. This release checks
+it with four other lenses: the vendors' **own client libraries** run end to
+end against it, an instance **left running for days** under traffic, whether
+the mock is **safe to host**, and whether every example the **documentation**
+prints actually runs. Each found real defects; each now has a check that keeps
+it found — `scripts/sdk_smoke.py`, `scripts/soak_test.py`,
+`scripts/doc_examples.py` (in CI), and regression tests for every fix.
+
+### Security
+
+Anyone operating an instance others can reach — the Render blueprint among
+them — should upgrade and set `MOCKDR_PUBLIC=true` (the blueprint now does).
+
+- **The recording proxy was an open, credential-forwarding proxy.** With the
+  documented admin token, anyone could point it at an internal or cloud-metadata
+  address and have anonymous requests forwarded there with the configured
+  upstream credential attached, and the answer relayed back. Outbound targets
+  are now checked — http(s) only, no link-local or metadata addresses
+  (169.254.0.0/16, fe80::/10, fd00:ec2::254, 100.100.100.200) — when configured
+  and again before every request.
+- **Webhook subscriptions could make the mock POST to any URL**, internal ones
+  included, on every matching event. Same check, at subscription and before
+  each delivery.
+- **`MOCKDR_PUBLIC`** (default `false`): refuses the recording proxy, outbound
+  webhooks, `POST /_dev/import`, `/_dev/rate-limit` and `/_dev/fault-injection`
+  with 403, and makes no outbound request at all. The mocked APIs, `/_dev/reset`
+  and scenarios work as usual. Local and CI use is unchanged.
+- `GET /_dev/export` no longer carries the proxy's upstream credentials; proxy
+  recordings are admin-only.
+- `POST /_dev/import` validates a snapshot before clearing anything, so a
+  malformed one can no longer leave a shared instance empty.
+- Kibana's `/api/console/proxy` clamps `..` at the Elasticsearch root; a crafted
+  path reached other vendors' APIs on the same instance.
+- Rate limiting, fault injection, tenant scoping and metrics recognise `/_dev`
+  by its real prefix; a vendor path merely containing `/_dev/` bypassed them.
+- **Request-driven resource caps.** Client regular expressions (SPL `rex`,
+  `regex`, `match()`; Elasticsearch `regexp`; KQL `matches`) that nest an
+  unbounded quantifier are refused — `^(a+)+$` hung a worker for 26 s.
+  Elasticsearch queries hold at most 4096 clauses (`maxClauseCount`); FQL
+  grouping is linear, not quadratic; SPL `makeresults`, `mvexpand` and
+  `mvrange` are bounded; deep JSON bodies and float overflow answer 400/FATAL
+  instead of 500.
+- The request audit log masks `client_secret`, `refresh_token`,
+  `client_assertion` and `code` as well.
+
+### Upgrading from 2.6
+
+- **Splunk sessions** expire after an hour *unused* (splunkd's
+  `sessionTimeout`), not eight hours after login. **HEC** answers an ack `true`
+  once and forgets idle channels after 600 s. **Search jobs** are reaped 600 s
+  after completion or last read; Elasticsearch scrolls and PITs at their
+  keep-alive. The Splunk event store holds 20,000 events (was 100,000).
+- **Kibana response actions** answer `{data: ActionDetails}` as Kibana does;
+  clients reading the old flat `agent_id`/`action` fields need updating.
+- **Sentinel** unset dates are `null`, not `""`.
+- **Regular expressions** with nested unbounded quantifiers are refused (see
+  Security).
+- An unknown `/_dev` scenario is a 400.
+- **Defender** unset dates are `null`, not `""`; **Cortex** alert `internal_id`
+  is an integer (older snapshots are migrated on import).
+- **SentinelOne** writes apply their whole `filter`; a filter with an unknown
+  member, or with every member null, is a 400 instead of acting on everything.
+- **Splunk** `eventCount` is the events a search returns (`| head 25` reports
+  25, not every match).
+- **Packaging:** `pip install ./backend` works (it did not), and pins FastAPI
+  and Starlette to the measured versions.
+- `toolkit/postman_collection.json` is removed; use `postman/` or `bruno/`.
+
+### Added
+
+- `scripts/sdk_smoke.py` — falconpy, msgraph-sdk with azure-identity and MSAL,
+  elasticsearch-py, splunklib, azure-mgmt-securityinsight, azure-monitor-query,
+  and the XSOAR SentinelOne and Cortex XDR integrations, driven end to end
+  against a running mock. Against 2.6.0 it failed six of nine vendors; it
+  passes nine of nine.
+- `scripts/soak_test.py` — two simulated days of traffic across all mounts;
+  fails on anything that grows without bound. `load_test.py` gains a "reset
+  under load" scenario.
+- `scripts/doc_examples.py` — runs every curl, SPL and KQL example in the docs,
+  in CI. `scripts/run_collections.py` runs the Postman and Bruno collections
+  before a release.
+- `MOCKDR_RESEED_INTERVAL` — re-seeds on a schedule, exactly as `/_dev/reset`,
+  so a long-running demo does not age into an empty estate; the blueprint sets
+  `12h`. README, "A long-running instance", lists what ages and when.
+- OIDC discovery on `/sentinel`, so azure-identity can authenticate.
+- `pip install ./backend` installs `mockdr.testing` for suites outside the
+  repository (TESTING.md, section 9).
+- README: pointing each vendor SDK at the mock, and serving TLS, which the
+  Azure SDKs require.
+
+### Fixed
+
+#### With the vendors' own SDKs
+
+**splunklib could not talk to the mock at all.** uvicorn never echoed
+`Connection: close`, so splunklib read empty bodies; its untyped form POSTs were
+not read as forms, so even the login failed; the `<sid>` answer was not
+well-formed XML; Atom entries lacked the `alternate` link every `.list()` uses.
+A job also answers as the bare `<entry>` `Job.is_done()` reads, v2 readers take
+`count`/`offset` from a POSTed body, and `data/inputs` lists the input kinds.
+
+**Sentinel through the Azure SDKs.** Unset dates were `""`, which made
+azure-mgmt-securityinsight fail to deserialize whole pages; systemData carries
+real dates; the Logs API applies `timespan`.
+
+**Graph hunting accepts the SDK's body.** msgraph-sdk sends `query`/`timespan`
+in lower case, as the CSDL declares; every SDK hunt was a 400.
+
+**Kibana response actions answer `ActionDetails`**, so a client can poll
+`data.isCompleted`; the action list applies paging and the date window.
+
+**Cortex answers what the XSOAR integration reads**: extra-data `host_ip` as a
+comma-separated string (the list crashed every fetch), `get_versions` per
+platform, and `get_alerts_by_filter_data` evaluating its filters.
+
+**`indices.delete(ignore_unavailable=True)`** on a missing index is acknowledged.
+
+#### Over a long-running instance
+
+**A long-running instance kept everything.** Expired tokens (which 2.6.0's
+reset preserved forever), Splunk jobs and sessions, HEC channels, ES contexts
+and token documents are forgotten on each product's schedule by a sweep every
+minute; Deep Visibility and XQL queries and Defender/Cortex actions are capped.
+50,000 requests now leave nothing growing without bound.
+
+**Actions settle on the device's time**, whether or not anyone reads them, so
+Splunk shows the settled state, dated when it settled; an S1 transition in
+flight survives a restart.
+
+**Expired tokens say so** — Elasticsearch `token expired` with its Bearer
+challenge, refresh tokens refused after 24 h; Sentinel ARM
+`ExpiredAuthenticationToken`.
+
+**Reset and import are atomic.** A request served during either saw a cleared
+store — half the requests of 16 concurrent clients got 401s during an import.
+
+**`MOCKDR_PERSIST` saved nothing under steady traffic**: its debounce restarted
+on every write. It saves after 2 s of quiet or at most 30 s after the first
+unsaved write, fsync'd before the rename; a 2.5 snapshot's renamed values are
+rewritten to the current vocabulary on load.
+
+#### In the documentation
+
+**Every runnable example works** — 33 of 100 failed against 2.6.0, among them
+token examples without the `scope` Entra now requires, SPL examples searching
+fields no event carries, DEV routes named without `/web/api/v2.1`, and a setup
+guide documenting Falcon and Defender at the wrong paths.
+
+**The collections run end to end from the base URLs alone** — Postman 314/315
+(was 67/316), Bruno 240/240 (was 29/245). Two requests used to lock a run out
+until a restart.
+
+**Also:** Splunk `'single quoted'` names a field in `eval`/`where`; SentinelOne
+`remote-scripts/execute` reads its `filter`; the GitHub Action's base-URL
+outputs include `/cs`, `/mde` and Graph.
+
+#### Left over from the passes
+
+**`pip install ./backend` failed** — a build backend that does not exist, a
+readme outside the project, a conflicting licence classifier. It installs now,
+with the fixtures and vendor references the app reads at run time, and pins
+FastAPI and Starlette as `requirements.txt` does, so an installed copy cannot
+pull the Starlette that sends `Vary: Origin`.
+
+**A partial `/_dev/import` locked everyone out** by dropping the S1 API tokens,
+until a restart. Import keeps the tokens and sessions a reset keeps.
+
+**Sentinel's token endpoint** accepts HTTP Basic, as its discovery document
+advertises, and answers an unknown client 400 AADSTS700016 like the other two
+Entra mounts; a request without `grant_type` gets Entra's AADSTS900144 wording
+on all three.
+
+**SentinelOne writes honour `filter`.** Device control, STAR rules,
+exclusions, restrictions, IOCs and firewall creates are scoped by it; bulk
+deletes, move-agents and the alert actions select by the whole filter.
+Cloud-detection alerts carry `agentRealtimeInfo`, which XSOAR reads and the
+recorded product replies contain.
+
+**Splunk:** a KV store collection's configuration names the app its data is
+served from; `$regex` is guarded against catastrophic backtracking (24.7 s
+before) and a pattern that does not compile no longer answers 500.
+
+**Cortex:** `run_script` and the endpoint actions answer "No endpoint was found
+for creating the requested action" when their filters select nobody, the phrase
+XSOAR's integration recognises.
+
+**Defender** fixtures and records answer null for unset dates, as Microsoft's
+examples do.
+
+### Changed
+
+- Graph, Defender and Sentinel serve their token, discovery and key-set routes
+  from one Entra authority implementation; the five pending actions share one
+  settle wait and sweep (`application/settling.py`); one ISO-8601 reader, one
+  next-page URL builder, shared ASGI helpers and one write-filter selector
+  replace their copies; 23 unused definitions are gone. A recorded diff of
+  5,710 requests showed no behaviour change from the consolidation.
+- The test suite runs in about 180 s instead of 270 s (coverage through
+  `sys.monitoring`, no real sleeps in the webhook retry tests), and an
+  order-dependent failure under xdist is fixed.
+
+### Not changed, and why
+
+Falcon's incidents routes stay absent: CrowdStrike removed the collection from
+the API in August 2026. Unverified, and left: the real wording of Falcon's and
+the Microsoft mounts' expired-token answers; per-scope SentinelOne system
+configuration; Cortex's 403 wording; whether Cortex puts the no-endpoint detail
+in `err_msg` or `err_extra`; real-time response and automation rules, which the
+mock does not serve.
+
+## [2.6.0] - 2026-10-14
+
+An audit of all eight mounts against the products they stand in for, done
+for what the drift scripts cannot see: protocol semantics, paging, auth
+flows, status codes and behaviour rather than property names. Five audits
+reported; every behaviour they described was reproduced against the code
+before it was changed, and every change carries the vendor source it
+follows. What could not be verified was left alone and is named below.
+
+### Upgrading from 2.5
+
+Most of this release makes the mock refuse, or answer differently, where the
+product does. A client test written against 2.5 may have pinned the old
+behaviour. In particular:
+
+- **Status codes.** Defender machine actions answer `201`; Falcon device
+  actions `202`, IOC and host-group creates `201`; Sentinel PUT answers `201`
+  on create and DELETE of a missing resource `204`.
+- **Defaults and limits.** SentinelOne list routes default to `limit=10`
+  (was 25) and refuse `skip` above 1000. Defender takes `$top` up to 10,000.
+  Falcon query limits rise to gofalcon's documented bounds. Cortex incidents
+  and endpoints answer at most 100 per call.
+- **Graph paging and queries.** `@odata.nextLink` now points at the mock and
+  carries the whole query. Directory collections refuse `$skip` and page by
+  `$skiptoken`. `$search` and the other advanced queries need
+  `ConsistencyLevel: eventual`; `$count=true` without it is ignored instead
+  of refused.
+- **Graph hunting** applies the documented 30-day default `Timespan`. On a
+  fresh seed that hides 2 of 355 `DeviceNetworkEvents` rows, and more as a
+  long-running instance ages, as retention does.
+- **Tokens.** The Entra token endpoints on `/graph` and `/mde` refuse any
+  scope that is not that API's `/.default`, and an unknown client is
+  `400 unauthorized_client`. A Sentinel token is for the resource its scope
+  named: ARM and Log Analytics each need their own. Elasticsearch's
+  `/_security/oauth2/token` now needs an authenticated caller.
+- **Vocabulary.** Cortex `is_isolated` is `AGENT_ISOLATED` /
+  `AGENT_UNISOLATED` (and two pending states); XQL status is
+  `PENDING` / `SUCCESS` and `start_xql_query` answers the id as a string.
+  SentinelOne `threatInfo.mitigationStatus` stays inside its documented enum.
+  The Kibana signals route reads `.alerts-security.alerts-default` and
+  answers `kibana.alert.*` documents.
+- **Writes that need what the product needs.** Defender actions need
+  `Comment`; Sentinel incident PUT replaces and needs `title`, `severity`,
+  `status`; Kibana `signals/search` and `/api/console/proxy` need `kbn-xsrf`;
+  a Splunk REST search must open with `search` or `|`, as splunkd requires.
+- **Seed data.** S1 hostnames and hardware now fit the OS, one agent in twelve
+  is network-quarantined, and every other vendor copies host facts from S1.
+  Hostnames, users and isolation therefore differ from 2.5 across vendors;
+  record ids do not. Seeded indicators use documentation ranges and
+  `.example`/`.test`.
+- **`/_dev/reset`** keeps the tokens and Splunk sessions it issued, turns
+  fault injection off, and stops a running playbook.
+
+### Added
+
+- **Cortex:** `/incidents/get_multiple_incidents_extra_data/`, the route
+  XSOAR's fetch-incidents uses, in the recorded shape;
+  `/xql/get_query_results_stream` for results above 1,000 rows.
+- **Splunk:** `search/jobs/{sid}/results_preview` (v1 and v2), which
+  splunklib's `Job.preview()` reads.
+- **Entra:** `/{tenant}/v2.0/.well-known/openid-configuration` on `/graph`
+  and `/mde`, which MSAL and azure-identity read before the token call
+  (tokens remain opaque; see the Graph integration guide for the discovery
+  flags). A tenant the mount does not host is refused `400 invalid_tenant`
+  (AADSTS90002), as Entra refuses it.
+- **Elasticsearch:** a working token service — password, client-credentials
+  and refresh grants, 20-minute tokens accepted as `Bearer`, and
+  `DELETE /_security/oauth2/token`.
+- **Kibana:** every API also under `/s/default/`.
+- **SentinelOne:** `countOnly=true` on list routes.
+- **Splunk:** a REST search that does not open with a command is refused, as
+  splunkd refuses it (see Fixed).
+- **Conformance:** 26 new probes against real Splunk and Elasticsearch/Kibana
+  for bulk, compatibility headers, array queries, `bool` forms, aggregation
+  order, SPL case handling, and the Kibana routes above.
+
+### Fixed
+
+#### Microsoft Graph and Defender for Endpoint
+
+**A `@odata.nextLink` led to Microsoft, and forgot the query.** Graph and
+Defender built every next link as a fixed string on the production host,
+without `$filter`, `$select`, `$orderby` or `$search`. A pager following it
+verbatim, as every SDK does, left the mock; pointed back at it, page two of a
+filtered query was page two of everything. The link is now the URL the
+client called, every parameter kept and only the cursor advanced, as
+<https://learn.microsoft.com/en-us/graph/paging> describes.
+
+**Directory objects took `$skip`.** Graph refuses it on users, groups,
+applications, service principals, directory roles, administrative units and
+the organization with `400 Request_BadRequest`, and pages them by an opaque
+`$skiptoken`. Collections that document `$skip` keep it.
+`/users/{id}/memberOf` now announces its next page.
+
+**Advanced directory queries without `ConsistencyLevel`.** `$search`,
+`endsWith`, `ne`, `not`, and `$filter` with `$orderby` on users and groups
+answer `400 Request_UnsupportedQuery` without the advanced-query parameters.
+`$count=true` without the header is silently ignored, as documented, where
+the mock refused it. `/groups` takes `$count`.
+
+**The Entra token endpoints behaved like no Entra.** `/graph` and `/mde`
+accept HTTP Basic client authentication, refuse a scope that is not this
+API's `/.default` with `invalid_scope` AADSTS70011 (`scope=x` minted a
+working token), and answer an unknown application with
+`400 unauthorized_client` AADSTS700016. Refusing a foreign resource at the
+token endpoint, where Entra would issue the token and the API reject it, is a
+documented deviation. Graph's 401 challenge names the authority's
+`/authorize` endpoint and Graph's app id.
+
+**Defender machine actions answered 200 and took anything.** They answer
+`201 Created`, require `Comment` (`MissingRequiredParameter`,
+case-sensitive), check `IsolationType` and `ScanType`, and refuse a second
+action of a kind while one is pending with `ActiveRequestAlreadyExists`. A
+refused isolation no longer changes the machine; `runliveresponse` with
+`Commands` no longer answers 500.
+
+**The console says why Defender refused an action.** A second scan pressed
+while the first is pending is refused with `ActiveRequestAlreadyExists`; the
+machine view swallowed the refusal and now shows Defender's message.
+
+**Defender's `$top` stopped at 1,000.** The documented maximum is 10,000
+(8,000 on vulnerabilities).
+
+**`$filter` as each product documents it.** Graph takes `in`, lambdas over
+primitive collections and unquoted GUIDs in lambdas. Defender filters only
+on the properties each collection page lists (`400 ODataError` otherwise) and
+keeps refusing `in`. A slash-heavy filter no longer costs seconds in the
+lambda patterns.
+
+**Alert updates stored any value.** Defender alert updates and Graph
+alerts_v2 PATCH refuse a status, classification or determination their page
+does not list. `batchUpdate` requires `alertIds` and answers an empty 200.
+alerts_v2 and incidents take `$count`.
+
+**Defender collections shared one `@odata.context`.** Each names its entity
+set (`#Machines`, `#Alerts`, …) on `api.security.microsoft.com`.
+
+**Graph answers carried no `request-id`.** Every Graph answer carries
+`request-id` and `client-request-id`, echoing the caller's id when sent, and
+`innerError` names the same two.
+
+**`runHuntingQuery` ignored `Timespan`, and an empty hunt misreported its
+columns.** All five documented `Timespan` forms are honoured, with the
+30-day default. A hunt matching nothing reports the projection's schema, on
+Graph and Defender alike.
+
+#### CrowdStrike Falcon
+
+**Falcon's repeated `ids` were read as one.** gofalcon sends
+`?ids=a&ids=b&ids=c` (`collectionFormat: multi`); six routes kept only the
+last, so three hosts asked for came back as one with a 200, and an IOC delete
+by three ids deleted one. Every repetition is read; the comma form still
+works.
+
+**Falcon page sizes up to what gofalcon documents.** Ten query routes refused
+page sizes Falcon serves. `/devices/queries/devices/v1` refuses
+`offset + limit` of 10,000 or more as Falcon does, instead of an empty page
+that reads as the end of the fleet.
+
+**Scroll and `after` tokens are opaque, and `total` holds on every page.**
+devices-scroll reported `total: 0` after page one, so falconpy's own
+scrolling sample stopped after two pages; a foreign token was a 500 and is a
+400. The IOC combined route reads `after`.
+
+**`field|direction` sort orders the answer.** gofalcon documents
+`status|asc`; every parser split on the last `.`, so the pipe form was
+ignored and a dotted field lost its last segment. Both spellings work
+everywhere.
+
+**FQL reads `~` and `'now-24h'`.** A text match was refused and a relative
+timestamp compared as a string — nothing matched `>`, everything `<`.
+
+**Falcon writes answer the status gofalcon expects** — device actions 202,
+IOC and host-group creates 201. gofalcon reported each of these writes as a
+failure.
+
+**Every Falcon answer carries `X-CS-TRACEID` and its rate-limit budget**
+(`X-RateLimit-Limit`, `X-RateLimit-Remaining`), as gofalcon declares.
+
+**A scope refusal says "access denied, authorization failed"**, as captured
+Falcon 403s do. The case-tag delete reads `id` and `tag` from the query
+string, as the SDKs send them.
+
+#### SentinelOne
+
+**Mitigation writes the documented `mitigationStatus`.** Actions wrote
+"killed", "quarantined" and the like into an enum of `not_mitigated`,
+`mitigated`, `marked_as_benign`, so `mitigationStatuses=mitigated` never
+found a freshly mitigated threat. The action is recorded in the threat's
+`mitigationStatus` list; `remove_macros` and `restore_macros` are accepted.
+
+**`totalItems` counts before `skip`, and `skip` stops at 1000.** `skip=50`
+over 60 agents answered `totalItems: 10`.
+
+**Threat actions honour their whole filter.** Six actions read only
+`filter.ids`, so one scoped by `agentIds` affected nothing with a 200. Verdict
+and incident-status values outside their enums are refused.
+
+**List pages default to ten**, as every list route documents.
+`/agents/applications` and `/agents/processes` are no longer cut short.
+
+**Connect and disconnect pass through `connecting` / `disconnecting`** and
+settle about a second later.
+
+#### Cortex XDR
+
+**XQL answers the execution id as a string, and polls the way Cortex does.**
+`start_xql_query` answered `{"reply": {"query_id": …}}`, and the XSOAR client
+sent the dict back. `get_query_results` speaks `PENDING`/`SUCCESS`, honours
+`pending_flag` and `limit`, and above 1,000 rows hands out a `stream_id`. A
+malformed `query_id` or an empty `query` is a 400, not a 500; `get_quota`
+answers numbers.
+
+**Endpoints speak `AGENT_*` and isolate asynchronously**, through
+`AGENT_PENDING_ISOLATION` (or `_CANCELLATION`) until the agent acknowledges,
+so XSOAR's isolate-and-poll completes. The `isolate` filter keeps its
+lower-case values.
+
+**`update_incident` unassigns on `"none"`** instead of assigning a user
+called "none".
+
+**Incidents and endpoints page at most 100, and a bad bound is a 400.** A
+`search_from` or `search_to` that is not a non-negative integer answered 500.
+
+#### Microsoft Sentinel
+
+**An incident PUT replaces, and requires its three members.** It merged like
+a PATCH. Server-owned properties survive; `title`, `severity` and `status` are
+required; a create answers 201.
+
+**PUT answers 201 on create; DELETE of nothing is 204**, for incidents,
+comments, alert rules, watchlists and their items, bookmarks and indicators,
+as the 2024-03-01 spec declares.
+
+**Comments belong to their incident.** Keyed by name alone, comment `x` under
+one incident rewrote another's. A comment under a missing incident is a 404,
+and its id is `.../incidents/{id}/comments/{name}`.
+
+**Incident entities answer `metaData` as an array**, with full ARM entity ids.
+
+**Log Analytics answers its own error envelope, typed columns, and a schema
+when empty** — `BadArgumentError` with an `innererror`, Kusto column types.
+
+**A Sentinel token is for the resource its scope named.** ARM refuses a
+non-ARM token with 401 `InvalidAuthenticationTokenAudience`; Log Analytics
+refuses a foreign one with 403. Bruno and Postman fetch a separate token.
+
+**ARM plumbing.** Every ARM answer carries `x-ms-request-id` and
+`x-ms-correlation-request-id`; names match without regard to case; a
+resource's `id` names the subscription, group and workspace the request
+addressed (the one workspace is still served under any name, ADR-012).
+
+#### Elasticsearch and Kibana
+
+**Bulk works the way the official 8.x clients send it.** elasticsearch-py
+sends `application/vnd.elasticsearch+x-ndjson; compatible-with=8`, refused
+with a 406. All `vnd.elasticsearch+` types are read; `/{index}/_bulk` exists;
+an action with no index anywhere refuses the request whole before anything is
+written; a delete of a missing document no longer sets `errors: true`.
+
+**`compatible-with` is read.** Versions 7 and 8 are served, anything else is
+`400 media_type_header_exception`, as a 9.x client meets against an 8.x
+cluster — with `X-Elastic-Product` on the refusal, as measured.
+
+**`term`, `terms` and `range` see into arrays, and `bool` takes every
+documented form.** `terms` on the alerts' own `event.category` list found
+nothing. `bool` arms accept a single object; every documented
+`minimum_should_match` string works, where some answered 500.
+
+**`terms` aggregations obey `order`, and metrics count every array value.**
+
+**The token service issues tokens that work** (see Added); it used to issue
+anyone an hour-long uuid that mockdr's own Bearer check refused.
+
+**`signals/search` passes the search through to the alerts index**, as Kibana
+8.15 does: `query`, `aggs`, `_source`, `fields`, `track_total_hits`, `size`,
+`runtime_mappings` and `sort` reach `.alerts-security.alerts-default`; `from`
+does not. Status changes by query use the same index.
+
+**Kibana checks `kbn-xsrf` and `kbn-version`, and both products say 8.15.0**,
+the release all of this is measured on (Lucene 9.11.1). Other space ids than
+`default` stay a 404, deliberately.
+
+#### Splunk
+
+**`count` goes to 50,000**, limits.conf's `maxresultrows` default, not 10,000.
+
+**A REST search has to open with a command.** Only Splunk Web prepends the
+implicit `search`. Measured on splunkd for this release, on oneshot, normal,
+export and v2 alike: `index=main | head 1` answers 400 `Unknown search command
+'index'.`, while `search index=main …` and `| makeresults` run. mockdr ran all
+three. Saved searches, stored without the leading `search`, still dispatch.
+
+**A search ignores case, a `where` does not.** `host=WEB01` finds `web01`,
+`CASE()` makes case count; `where` compares case and treats `*` literally —
+only `like()` globs.
+
+#### Across the mounts
+
+**The same seed is the same store in every process.** Defender's
+`rbacGroupId` came from Python's salted `hash()`, a Graph incident's name
+from set order, sign-in app ids from draws made at import. They are stable,
+and the sign-in log names Teams, Exchange Online, the Office 365 Portal and
+Graph Explorer by their real first-party ids.
+
+**A client's Elasticsearch indices survive a restart** and an export/import.
+The collections deliberately not persisted are named with a reason, and a
+test holds every store collection to one or the other.
+
+**`/_dev/reset` stops a running playbook first**, which used to save stale
+objects into the fresh seed up to 20 s later; **keeps the tokens and sessions
+it issued**, so SDKs that cache credentials no longer get a 401 after the
+first reset; and **turns fault injection off**.
+
+**Scenarios hit the same targets after every reset**, whatever was served
+before; Cortex's canned exclusion no longer changes on every read.
+
+**A record's later timestamp no longer precedes its earlier one**, in seven
+places.
+
+**One host tells one story across vendors.** S1 hostnames and models fit the
+OS — no more `RHEL-` hosts running Ubuntu or ThinkPad servers — and Intune,
+Cortex, Defender and Elastic copy hardware, users, domain, addresses, dates
+and isolation from the S1 agent. Cortex and Elastic endpoints are in
+`edr_id_map`.
+
+**Seeded indicators name nobody's real infrastructure.** S1, Cortex and
+Defender indicators used real, often registered domains and real addresses,
+Tor exits among them.
+
+### Not changed, and why
+
+Measured or documented evidence was missing for: Falcon's entity-id caps (the
+refusal is undocumented); `/results` before DONE answering 204; Cortex update-incident
+enum and comment handling, the advanced-auth replay window, and XQL
+`PARTIAL_SUCCESS`/`FAIL`; Sentinel's body `etag` and incident-number reuse;
+Defender's `Requestor` source and offboard's status; Teams 404 codes;
+`tstats`, `lookup`, `chart`, `append` and other SPL commands, which still fail
+loudly. Tokens on the Microsoft mounts remain opaque rather than JWTs.
+
+## [2.5.0] - 2026-10-14
+
+### Added
+
+**`DeviceNetworkEvents` is an Advanced Hunting table.** Naming it answered
+`400 badRequest` — "a recognized table name is expected" — on both
+`POST /mde/api/advancedqueries/run` and Graph's
+`POST /security/runHuntingQuery`, and it is the table a connector watching
+device-to-provider traffic is built around (#51). Nothing in the store held
+network connections, so this is a new collection, `mde_network_events`, with
+its own seeder rather than a projection of an existing one.
+
+About 360 connections over the seven days before each device's last check-in.
+Every row's `DeviceId` and `DeviceName` join `DeviceInfo`; only onboarded
+devices report, as in Defender. The initiating processes fit the platform
+(`chrome.exe`, `ms-teams.exe`, `mssense.exe` on Windows; `python3`, `curl`,
+`wdavdaemon` on macOS and Linux), and user processes run as an account logged
+on to that device, with one directory object id per user across the estate.
+System processes carry no UPN, and `InitiatingProcessVersionInfoCompanyName`
+is empty off Windows, because both are what Defender reports. The same host
+resolves to the same `RemoteIP` everywhere — an address from the RFC 5737
+documentation ranges, so no row claims a real service lives at somebody
+else's real address; connections to the device's own subnet are `Private`
+and carry no `RemoteUrl`. Destinations include the
+office suite, developer tooling and the LLM providers (`api.openai.com`,
+`api.anthropic.com`, `generativelanguage.googleapis.com`).
+
+21 columns: the 11 the issue named — `Timestamp`, `DeviceId`, `DeviceName`,
+`InitiatingProcessFileName`, `InitiatingProcessFolderPath`,
+`InitiatingProcessVersionInfoCompanyName`, `InitiatingProcessAccountUpn`,
+`InitiatingProcessAccountObjectId`, `RemoteUrl`, `RemoteIP`, `RemotePort` —
+and `ActionType`, `LocalIP`, `LocalPort`, `Protocol`, `RemoteIPType`,
+`InitiatingProcessCommandLine`, `InitiatingProcessId`,
+`InitiatingProcessAccountDomain`, `InitiatingProcessAccountName`, `ReportId`.
+
+The seeder draws from its own RNG. Inserted into `generate_all` on the shared
+stream, it would have shifted every Elastic, Cortex XDR, Splunk, Sentinel and
+Graph record seeded after it. Compared collection by collection against a
+2.4.0 seed, every other collection comes out as it did.
+
+**`ago()`, `now()` and `datetime()` in hunting queries.** Nearly every
+production hunting query opens with `where Timestamp > ago(…)`, and the
+evaluator read `ago` as a column that does not exist — so a connector that got
+past the table name met a 400 on its first line. Timespans take `d`, `h`, `m`,
+`s` and `ms`, decimals included (`ago(1.5h)`). A datetime compares with a
+timestamp column as an instant rather than as text: the seeded `…00.000Z` and
+an ISO literal without milliseconds do not sort the same way as strings.
+`extend Cutoff = ago(1d)` yields a timestamp, typed `DateTime` in the schema.
+A malformed timespan or date is a 400, as before.
+
+### Fixed
+
+**Graph's `runHuntingQuery` answered in Defender's envelope.** It handed back
+`/mde/api/advancedqueries/run`'s body verbatim — `Schema` of `{Name, Type}`,
+`Results`, `Stats` — where Graph answers a
+`microsoft.graph.security.huntingQueryResults`: `@odata.context`, camelCase
+`schema` of `{name, type}`, `results`, and no `Stats`. A Graph SDK client
+deserialised every hunt as empty, and a raw client written against the mock
+read keys production does not send. The rows and the evaluator are shared;
+the MDE route keeps its own, correct, PascalCase shape.
+
+**A hunt demanded a writer.** Graph's least-privileged permission for
+`runHuntingQuery` is `ThreatHunting.Read.All`, and `scripts/authz_audit.py`
+already listed it among the POSTs that only read — but the route required an
+owner or contributor, so a reader on a plan that includes hunting got a 403.
+
+**A freshly built image sent `Vary: Origin` on every answer.** FastAPI accepts
+a range of Starlette versions and `requirements.txt` named none, so a build
+today resolves Starlette 1.8, whose CORS middleware adds the header whether or
+not the request carried an `Origin`. Neither splunkd nor Elasticsearch sends
+it: the conformance harness reported 265 Elasticsearch/Kibana and 8 Splunk
+differences against an image built from the 2.4.0 tree, all of them this one
+header, and 0 once Starlette is pinned to the 1.6.0 that 2.4.0 was measured
+with. A pinned dependency would have kept the published image and the measured
+one the same build.
+
+### Security
+
+`axios` 1.19.0 → 1.20.0 and `vue` 3.5.41 → 3.5.44 in the console, for
+advisories published since 2.4.0 (`npm audit --omit=dev` reported eleven
+against axios, among them GHSA-vh66-26gq-q6x8 and GHSA-r4gj-5m52-g5wh, and
+GHSA-g2v6-rqmx-r4w6 against `@vue/server-renderer`). Lockfile only; both were
+inside their declared ranges. `frontend/package-lock.json` also carried the
+2.3.0 version string through the 2.4.0 release and is back in step.
+
+## [2.4.0] - 2026-09-03
+
+### Added
+
+**`scripts/rfc_conformance.py` — the protocol, not just the products.**
+Every other check here asks whether an answer matches a vendor. This asks
+whether it matches the specification, which is a different and finite
+question: 20 normative requirements of RFC 9110, 6749, 6750, 7617 and 8259
+bear on an HTTP origin server serving JSON over Basic, Bearer and client
+credentials, and they can be listed and ticked off. Ranges, cookies and JWT
+are named as not in play, by measurement rather than omission — no mount
+serves a partial representation, nothing sets a cookie, every token issued
+is opaque.
+
+All 20 are met. Six are recorded as met-with-an-exception, in two kinds an
+assessment tool has to keep apart. Six are requirements the *product* breaks
+and the simulation follows: Elasticsearch 8.15 gzips a 242-byte answer
+without a `Vary`; Kibana 8.15 answers 401 with no challenge; splunkd's Basic
+challenge names no charset; Falcon answers a bad secret in its own envelope
+rather than with an `error` and an `error_description`. Elasticsearch also
+sends no `Date` at all, which this mock cannot follow — the header is the
+ASGI server's and its switch is process-wide. A mock more conformant than the thing it stands in for
+tests clients against a world that does not exist. The seventh is
+unmeasurable: SentinelOne's 401 carries no challenge, and its swagger
+declares the credential `type: apiKey` rather than an HTTP authentication
+scheme — `ApiToken` is in no IANA registry and no SentinelOne runs here, so
+emitting an invented `ApiToken realm=...` would trade a known gap for an
+unknown fiction.
+
+**`scripts/mutation_probe.py` — measure the gates, do not trust them.** "32
+of 32 green" says nothing about the questions nobody asked. Ten defects were
+injected into a spread of old code and new — a comparison flipped, a sort
+reversed, a boundary loosened — and **five went through 4975 tests and 32
+audits without a murmur**: `/threats` came back oldest-first, a keyset cursor
+resumed at the wrong record, a machine reported a neighbour's
+vulnerabilities, the CrowdStrike branch of Sentinel's entity extraction
+stopped running, and the last page of a Graph collection announced another
+that is not there. Each is now pinned by the behaviour a client depends on
+rather than by the line that was mutated; re-running the same ten
+injections catches ten. Restoring the tree is guarded by `atexit` and by the
+three signals a timeout arrives as — the first run was killed at ten minutes
+and left a mutation on disk.
+
+**Four checks on the console, which nothing had ever compared with the API.**
+`vue-tsc` checks the views against the console's own interfaces and never
+the interfaces against the answers, so a type copied from a seeder rather
+than from a vendor schema type-checks perfectly and renders nothing.
+`frontend_type_drift.py` calls each documented GET and reports every
+declared field no record carries; `frontend_body_drift.py` compares the
+members the console writes with what each vendor's reference recognises;
+`frontend_param_drift.py` resolves every `<name>Api.<method>({...})` in a
+view or store to the route it calls and compares the literal's keys with the
+parameters that route reads; `frontend_value_drift.py` asks whether the
+string a comparison tests for ever actually occurs, because a branch on a
+value no answer carries never runs. Between them they found ten fields, two
+Falcon routes written in the older spelling, four calls asking for a page
+nobody read, and fifteen Graph incidents that were all `active`.
+
+### Fixed
+
+**A `Date` header that was never missing.** An earlier entry in this section
+claimed no answer carried one and added a middleware to supply it. Both were
+wrong, and the probe was why: it read `headers.get("Date")` out of a dict
+keyed in lower case, so it found nothing on every mount and reported that as
+the mock sending nothing. uvicorn has always added `Date` and `Server` after
+the app answers — which is exactly why it has a switch for each, and why the
+Dockerfile passes `--no-server-header`. The middleware is removed; it changed
+nothing a client could see.
+
+What survives is the lesson about *where* a requirement is measured.
+`rfc_conformance.py` checked §6.6.1 through an in-process client, which
+speaks to the application and never to the server, so it was reporting on a
+layer that cannot answer the question. It measures over HTTP now, against an
+instance `ci.sh` and the workflow both start, and reports *unmeasured*
+rather than met when there is none. Elasticsearch's own silence on `Date` is
+recorded as a departure this mock cannot follow rather than one it
+reproduces: uvicorn's switch is process-wide, so one mount cannot stay quiet
+while the others speak.
+
+**Eleven collections could not be paged.** `paging_audit.py` walked 42 and
+skipped everything that did not *declare* a page-size parameter, which is
+how nine Graph collections went unwalked while ignoring the `$top` their 22
+siblings read, and how every Splunk route stayed invisible — those are paged
+by middleware and the OpenAPI says they take nothing. It now tries the
+spelling each mount's clients send and believes the answer rather than the
+schema, borrows path ids from the collection that holds them instead of
+inventing uuids that 404, and prints its own denominator. Three SentinelOne
+collections that document `limit`, `cursor`, `skip` and `skipCount` took
+none of them; six Graph sub-collections and two Defender ones ignored
+`$top`; and `/services/server/status` was sliced by the Splunk paging
+middleware, which splunkd does not do — measured at count 1, 2 and 5, seven
+sub-resources every time.
+
+**A vocabulary borrowed from the product next door.** Defender's alerts
+answered `BenignPositive`, which is Sentinel's word, vendored under
+`sentinel-common/IncidentTypes`; Defender's own docs list three
+classifications and none of them is that. The three are taken in turn rather
+than drawn, because eight resolved alerts over three values left
+`TruePositive` unseeded and a client filtering for it cannot tell an empty
+estate from a broken filter. Every Graph security alert answered
+`detectionSource: customDetection` whatever raised it, while the Defender
+alert it derives from names five different sources; and all fifteen Graph
+incidents were born `active` with no classification while the alerts under
+them were new, in progress and resolved. An incident is the alerts it
+groups now. `redirected` and `awaitingAction` stay unseeded on purpose —
+they mean a merge and a pending approval, and this mock models neither.
+
+**One host was as many entities as things mentioned it.** Sentinel's entity
+store is what a client joins incidents on, and every bridged alert and every
+machine action created a *new* record: the seeded estate held 70 entities
+that were 41 distinct things, and isolating a machine three times left three
+more `Host` records behind it. Two incidents on the same machine named two
+different records, so the join gave the wrong answer before anybody had
+written anything. An entity is found before it is created now, on the
+property that names its kind, and a later mention merges what it knows.
+
+**An isolation the SIEM never heard about.** ADR-009 promises that after an
+EDR command returns, the corresponding Splunk event already exists — and
+nothing asked that of each mount in turn. Asking it: SentinelOne's and
+Defender's actions arrive, Cortex XDR's endpoint actions arrived nowhere.
+That one was half-built rather than missing — `pan:xdr:endpoint` was named
+as the sourcetype, `shapes.xdr_endpoint` written to fill it, and sixty such
+events sit in the seeded backlog. Isolate, unisolate and scan publish now.
+CrowdStrike containment and Elastic endpoint isolation still do not, and are
+named with the reason rather than guessed at: Falcon audits containment as a
+`UserActivityAuditEvent` whose field *names* are vendored and whose
+`OperationName` and `ServiceName` *values* are recorded nowhere in this
+repo, and Elastic writes its endpoint actions to `.logs-endpoint.actions`
+rather than into any Splunk stream.
+
+**Two writes accepted a member and dropped it.** `PUT /exclusions` ignored
+`inject`, which the create had been taught to read in an earlier round, so
+an exclusion created with path-exclusion monitoring on could never have it
+turned off. `POST /firewall-control` and its update ignored `tagIds`, which
+the swagger documents on the body *and* on the answer and for which the
+record already had a place. Both were found after `write_effect.py` stopped
+revoking its own credential half way through — `POST /users/generate-api-
+token` rotates the caller's token, so every route the swagger lists after it
+answered 401 and was counted as a refused body.
+
+**Two answers the real products do not give.** A Splunk macro carried three
+members splunkd omits: the recorded fixture is a composite of three
+different macros, so `notable` — which takes no arguments — came back with
+an `args`, an `iseval`, and `histperc`'s error message about `perc` and
+`hist_rate`. And Kibana's two legacy action paths are not symmetric while
+this mock's were: `POST /api/endpoint/unisolate` answers 308 with a
+`location`, while `/api/endpoint/isolate` beside it is served where it
+stands.
+
+**The threat timeline answered 200 with eight blank events.** The seeder
+stored `{id, threatId, timestamp, type, event}` and the response is
+restricted to `schemas_TimelineViewSchema`, which names none of those but
+`id`, so every stored key was dropped and the completion refilled the gaps
+from the fixture: eight empty events dated 2018-02-27, the same eight on
+every threat in the estate. The console's own interface had copied the
+seeder's names, so both sides agreed and neither noticed — which is what the
+four console checks above were written to find.
+
+**Fields the console read under names nobody answers with.** Five Defender
+names the product does not use (`alertId`, `creationTime`, `softwareId`,
+`vulnerabilityId`, `agentVersion`), the endpoint column reading a field
+`public_threat()` strips, an account's `numberOfAgents` and `numberOfUsers`
+where the schema declares `totalLicenses`, an activity's endpoint where the
+vendor puts it in `data.computerName`, and a Kibana case's comment count
+snake-cased to `total_comment` where the product says `totalComment`.
+`/api/machines/{id}/vulnerabilities` rendered its records by hand and so
+skipped the `vulnerabilityId` → `id` rename, answering `id: ""` for every
+one — the identical defect that had already been fixed for
+`/api/vulnerabilities`, in a sibling route where nothing looked.
+
+### Changed
+
+**`scripts/README.md` is the map, and it had drifted twenty entries behind
+the territory.** It named twelve checks while CI ran thirty-two, so two
+thirds of the verification this repository does was undiscoverable —
+including every check added in the week the drift happened. It lists all of
+them now, and `test_the_map_matches_the_territory.py` checks that against
+`ci.yml` rather than trusting anyone to remember. `TESTING.md` no longer
+repeats a handful of the same names, which is what went stale.
+
+**`frontend/e2e/_perf.spec.ts` became `perf-budget.spec.ts`.** It was
+committed by accident out of a chunking round: four tests that measured and
+logged and asserted nothing, running in the suite and inflating its count.
+What it measured is worth keeping, so it says it now — Chart.js stays off
+the login screen, and no view fetches more than thirty JavaScript files.
+Both bounds sit between two measured states rather than being chosen: 42-46
+files per navigation with one chunk per icon, 15-19 grouped.
 
 ### Added
 

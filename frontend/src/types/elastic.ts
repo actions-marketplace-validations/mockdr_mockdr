@@ -37,6 +37,33 @@ export interface KibanaCasesResponse<T> {
 }
 
 /** Elastic Security endpoint metadata. */
+/**
+ * An endpoint record as `/api/endpoint/metadata` returns it.
+ *
+ * Everything about the host lives under `metadata`, and the agent's health
+ * beside it as `host_status`. `EsEndpoint` below is the flat shape the
+ * table wants; assigning one to the other left every cell undefined and the
+ * page drew twenty-five rows of nothing.
+ */
+export interface EsEndpointMetadata {
+  host_status?: string
+  metadata?: {
+    '@timestamp'?: string
+    agent?: { id?: string; version?: string }
+    host?: {
+      hostname?: string
+      name?: string
+      ip?: string[]
+      os?: { name?: string; full?: string; version?: string }
+    }
+    Endpoint?: {
+      status?: string
+      state?: { isolation?: boolean }
+      policy?: { applied?: { name?: string; status?: string } }
+    }
+  }
+}
+
 export interface EsEndpoint {
   agent_id: string
   hostname: string
@@ -78,15 +105,56 @@ export interface EsAlert {
   rule_id: string
 }
 
+/**
+ * A signal document as `signals/search` returns it — ECS, not flat.
+ *
+ * `EsAlert` below is what the table wants; this is what the API gives, and
+ * the two are not the same. Mapping between them by spreading `_source`
+ * produced an alert whose every field was undefined, and a table of
+ * twenty-five rows with nothing in them.
+ */
+export interface EsSignalSource {
+  '@timestamp'?: string
+  /**
+   * The alerts-as-data schema of `.alerts-security.alerts-<space>`, which is
+   * what 8.15's `signals/search` searches — not the legacy `signal.*` one.
+   */
+  kibana?: {
+    alert?: {
+      uuid?: string
+      status?: string
+      workflow_status?: string
+      severity?: string
+      risk_score?: number
+      rule?: { uuid?: string; rule_id?: string; name?: string }
+    }
+  }
+  host?: { name?: string; ip?: string; os?: { name?: string } }
+  user?: { name?: string }
+  process?: { name?: string }
+  file?: { name?: string }
+}
+
 /** Elastic Security case. */
 export interface EsCase {
   id: string
+  /**
+   * The saved object's opaque version, which every update must carry back.
+   *
+   * Kibana uses it for optimistic concurrency: send a stale one and it
+   * answers 409 "This case has been updated. Please refresh before saving
+   * additional updates." It is a base64 string — `WzIwNCwxXQ==` on the live
+   * 8.15 — and the detail page used to send `updated_at` in its place,
+   * which is a timestamp, so both status buttons 409'd every time.
+   */
+  version: string
   title: string
   description: string
   status: string
   severity: string
   tags: string[]
-  total_comment: number
+  /** Kibana mixes cases: snake_case timestamps, camelCase totals. */
+  totalComment: number
   created_at: string
   updated_at: string
   created_by: { username: string }

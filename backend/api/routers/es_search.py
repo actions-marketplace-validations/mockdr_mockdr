@@ -11,6 +11,7 @@ import re
 import secrets
 from collections.abc import Mapping
 from fnmatch import fnmatch
+from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -36,6 +37,23 @@ from utils.id_gen import new_hex
 _register_convertors()
 
 router = APIRouter(tags=["ES Search"])
+
+
+def _json_loads(text: str | bytes) -> Any:  # noqa: ANN401 - what json.loads returns
+    """``json.loads``, with a too-deep document refused as a decode error.
+
+    Python's parser gives out about a thousand levels down with a
+    RecursionError, which none of the handlers here caught: one NDJSON line
+    of brackets answered 500. Elasticsearch's parser has a nesting limit of
+    its own (Jackson's ``maxNestingDepth``, 1,000) and refuses the body as
+    unparseable, which is what the decode-error paths already say.
+    """
+    try:
+        return json.loads(text)
+    except RecursionError as exc:
+        doc = text if isinstance(text, str) else text.decode("utf-8", "replace")
+        msg = "Document nesting depth exceeds the maximum allowed (1000)"
+        raise json.JSONDecodeError(msg, doc, 0) from exc
 
 #: What each of these routes accepts, measured one parameter at a time on
 #: 8.15 against the cluster's own oracle: it calls an unrecognised parameter
@@ -519,7 +537,9 @@ def es_search_all(
 
 def _search_in_pit(pit_id: str, body: dict) -> dict:
     """A search addressed to a point in time rather than to an index."""
-    index = search_queries.context_index(pit_id) if pit_id else None
+    pit = body.get("pit") or {}
+    keep_alive = pit.get("keep_alive") if isinstance(pit, dict) else None
+    index = search_queries.context_index(pit_id, keep_alive) if pit_id else None
     if index is None:
         raise HTTPException(status_code=404, detail=build_es_error_response(
             404, "search_context_missing_exception",
@@ -544,7 +564,7 @@ def _body_or_source(body: dict, source: str | None) -> dict:
     if not source:
         return body
     try:
-        parsed = json.loads(source)
+        parsed = _json_loads(source)
     except ValueError as exc:
         raise ESQueryError(f"Failed to parse request body: {exc}") from exc
     return parsed if isinstance(parsed, dict) else {}
@@ -686,7 +706,7 @@ async def _mget_body(request: Request) -> dict:
             400, "parse_exception", "request body or source parameter is required",
         ))
     try:
-        body = json.loads(raw or request.query_params.get("source") or "{}")
+        body = _json_loads(raw or request.query_params.get("source") or "{}")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=build_es_error_response(
             400, "parse_exception", "request body is required",
@@ -711,8 +731,11 @@ async def es_mget_all(
 
 @router.post("/_bulk", operation_id="es_bulk")
 @router.put("/_bulk", operation_id="es_bulk_put")
+@router.post("/{index:esindex}/_bulk", operation_id="es_bulk_index")
+@router.put("/{index:esindex}/_bulk", operation_id="es_bulk_index_put")
 async def es_bulk(
     request: Request,
+    index: str = "",
     refresh: str | None = Query(default=None),
     _: dict = Depends(require_es_write),
 ) -> dict:
@@ -728,6 +751,12 @@ async def es_bulk(
     `update` of something absent created it — and `errors` was reported as
     `false` throughout, which is the one field a client checks. Bulk is how
     everything is written at scale, and none of it was.
+
+    `/{index}/_bulk` names the index every action without its own `_index`
+    writes to (BulkRequestParser's `defaultIndex`). The whole body is parsed
+    and validated before anything is written, as `BulkRequest.validate()`
+    does: an action that ends up with no index at all fails the request with
+    `action_request_validation_exception`, and nothing in it is applied.
     """
     raw = (await request.body()).decode("utf-8", errors="replace")
     lines = [line for line in raw.split("\n") if line.strip()]
@@ -735,15 +764,11 @@ async def es_bulk(
         raise HTTPException(status_code=400, detail=build_es_error_response(
             400, "parse_exception", "request body is required",
         ))
-    items: list[dict] = []
-    # `_bulk` obeys the same near-real-time rule as a single write: nothing
-    # it indexes is searchable until a refresh, and nothing it deletes stops
-    # being searchable until one.  Measured on 8.15.
-    forced = _makes_visible(refresh)
+    actions: list[tuple[str, dict, dict]] = []
     i = 0
     while i < len(lines):
         try:
-            action = json.loads(lines[i])
+            action = _json_loads(lines[i])
         except json.JSONDecodeError as exc:
             detail = _bulk_parse_error(lines[i], exc, i + 1)
             raise HTTPException(status_code=400, detail=detail) from exc
@@ -763,20 +788,58 @@ async def es_bulk(
             i += 1
             if i < len(lines):
                 try:
-                    doc = json.loads(lines[i])
+                    doc = _json_loads(lines[i])
                 except json.JSONDecodeError as exc:
                     raise HTTPException(status_code=400, detail=build_es_error_response(
                         400, "x_content_parse_exception", _jackson_message(lines[i], exc, i + 1),
                     )) from exc
-        index = str(meta.get("_index") or "")
-        doc_id = str(meta.get("_id") or new_hex()[:20])
-        items.append({verb: _bulk_action(verb, index, doc_id, doc,
-                                         refresh=forced)})
+        actions.append((verb, meta, doc))
         i += 1
-    errors = any(
-        int(next(iter(item.values())).get("status", 200)) >= 400 for item in items
-    )
+
+    problems = [
+        problem for verb, meta, _doc in actions
+        for problem in _bulk_validation_errors(verb, meta, index)
+    ]
+    if problems:
+        raise HTTPException(status_code=400, detail=build_es_error_response(
+            400, "action_request_validation_exception",
+            "Validation Failed: " + "".join(
+                f"{n}: {problem};" for n, problem in enumerate(problems, 1)
+            ),
+        ))
+
+    items: list[dict] = []
+    # `_bulk` obeys the same near-real-time rule as a single write: nothing
+    # it indexes is searchable until a refresh, and nothing it deletes stops
+    # being searchable until one.  Measured on 8.15.
+    forced = _makes_visible(refresh)
+    for verb, meta, doc in actions:
+        target = str(meta.get("_index") or index)
+        doc_id = str(meta.get("_id") or new_hex()[:20])
+        items.append({verb: _bulk_action(verb, target, doc_id, doc,
+                                         refresh=forced)})
+    # Only an item that carries an `error` is a failure. A delete that found
+    # nothing answers 404 with `result: not_found` and no error object, and
+    # the bulk reference's own example (docs-bulk.html, 8.15) shows exactly
+    # that item beside `"errors": false`.
+    errors = any("error" in next(iter(item.values())) for item in items)
     return {"errors": errors, "took": 1, "items": items}
+
+
+def _bulk_validation_errors(verb: str, meta: dict, default_index: str) -> list[str]:
+    """What `validate()` says about one bulk action, in its order.
+
+    Every write request first checks it has an index (ReplicationRequest,
+    InstanceShardOperationRequest); a delete or an update then needs an id,
+    where an index or create may leave it to be generated (DeleteRequest,
+    UpdateRequest, IndexRequest at v8.15.0).
+    """
+    problems: list[str] = []
+    if not (meta.get("_index") or default_index):
+        problems.append("index is missing")
+    if verb in ("delete", "update") and not meta.get("_id"):
+        problems.append("id is missing")
+    return problems
 
 
 def _bulk_item_error(index: str, doc_id: str, status: int,
@@ -888,7 +951,9 @@ def es_search(
     if scroll:
         # A scrolled search hands back the id the client pages with; without
         # it a fetch that works against a cluster stops after one page here.
-        page["_scroll_id"] = search_queries.open_context(index, search_body, "scroll")
+        page["_scroll_id"] = search_queries.open_context(
+            index, search_body, "scroll", keep_alive=scroll,
+        )
     return page
 
 
@@ -899,13 +964,13 @@ def es_search(
 )
 def open_pit(
     index: str,
-    _keep_alive: str | None = Query(default=None, alias="keep_alive"),
+    keep_alive: str | None = Query(default=None),
     _: dict = Depends(require_es_auth),
 ) -> dict:
-    """Open a point in time over an index."""
+    """Open a point in time over an index, kept alive for ``keep_alive``."""
     if not search_queries.index_exists(index) and not search_queries.indices_for_alias(index):
         raise _missing_index(IndexNotFoundError(index))
-    return {"id": search_queries.open_context(index, {}, "pit")}
+    return {"id": search_queries.open_context(index, {}, "pit", keep_alive=keep_alive)}
 
 
 @router.delete("/_pit", operation_id="es_close_pit")
@@ -929,6 +994,7 @@ def close_pit(body: dict = Body(...), _: dict = Depends(require_es_auth)) -> dic
 def scroll_search(
     body: dict = Body(default={}),
     scroll_id_param: str | None = Query(default=None, alias="scroll_id"),
+    scroll_param: str | None = Query(default=None, alias="scroll"),
     caller: dict = Depends(require_es_auth),
 ) -> dict:
     """The next page of a scrolled search.
@@ -954,7 +1020,8 @@ def scroll_search(
             "reason": reason,
         }, "status": 400})
     try:
-        return search_queries.scroll(scroll_id)
+        # `scroll` renews the context's keep-alive, from the body or the query.
+        return search_queries.scroll(scroll_id, body.get("scroll") or scroll_param)
     except search_queries.ScrollIdUnparsableError as exc:
         # A scroll id encodes which indices the scroll reads, so one the
         # cluster cannot parse cannot be authorised either — 8.15 refuses it
@@ -1314,8 +1381,8 @@ async def msearch(request: Request, index: str = "", _: dict = Depends(require_e
     responses: list[dict] = []
     for i in range(0, len(lines) - 1, 2):
         try:
-            header = json.loads(lines[i])
-            body = json.loads(lines[i + 1])
+            header = _json_loads(lines[i])
+            body = _json_loads(lines[i + 1])
         except json.JSONDecodeError as exc:
             raise ESQueryError(f"Failed to parse request body: {exc}") from exc
         target = str(header.get("index") or index or "_all")
@@ -1560,7 +1627,7 @@ async def validate_query(
     body: dict | None = None
     if raw.strip():
         try:
-            parsed = json.loads(raw)
+            parsed = _json_loads(raw)
         except ValueError:
             return {"valid": False}
         if not isinstance(parsed, dict):
@@ -1809,12 +1876,23 @@ async def get_index(request: Request, index: str) -> Response:
     operation_id="es_delete_index",
     dependencies=[es_refuses_unknown(*_DELETE_INDEX_PARAMS, source=False)],
 )
-def delete_index(index: str = "", _: dict = Depends(require_es_write)) -> dict:
+def delete_index(
+    index: str = "",
+    ignore_unavailable: str | None = Query(default=None),
+    _: dict = Depends(require_es_write),
+) -> dict:
     """Delete an index and everything written to it.
 
     `DELETE /` reaches the same endpoint with nothing named, and the cluster
     says so rather than refusing the verb: a client that built its URL from
     an empty variable gets told which argument is missing.  Measured on 8.15.
+
+    `ignore_unavailable`: "If false, the request returns an error if it
+    targets a missing or closed index" (Delete index API) -- so with true, a
+    missing index is acknowledged. The parameter was accepted and never
+    read, and `es.indices.delete(index=..., ignore_unavailable=True)`, the
+    elasticsearch-py idiom for "delete it if it is there" that test set-ups
+    open with, raised NotFoundError on a clean cluster.
     """
     if not index:
         raise HTTPException(status_code=400, detail=build_es_error_response(
@@ -1825,6 +1903,8 @@ def delete_index(index: str = "", _: dict = Depends(require_es_write)) -> dict:
         raise HTTPException(status_code=400, detail=build_es_invalid_index_name(index))
     result = search_queries.delete_index(index)
     if result is None:
+        if _flag(ignore_unavailable):
+            return {"acknowledged": True}
         raise HTTPException(
             status_code=404, detail=build_es_index_not_found(index),
         )

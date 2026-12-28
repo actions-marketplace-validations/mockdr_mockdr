@@ -1,6 +1,7 @@
+import asyncio
 import re
 from collections.abc import AsyncGenerator, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from functools import lru_cache
 from json import JSONDecodeError
 
@@ -13,26 +14,34 @@ from fastapi.staticfiles import StaticFiles
 from starlette.routing import Match
 from starlette.types import Scope
 
+import config
 from api import spa
 from api.auth import require_admin, require_auth
 from api.documented_body import require_documented_body
+from api.es_auth import refuse_stale_kbn_version
+from api.middleware.arm_headers import ArmRequestHeadersMiddleware
 from api.middleware.audit import RequestAuditMiddleware
 from api.middleware.body_limit import BodyLimitMiddleware
 from api.middleware.compression import CompressionMiddleware
+from api.middleware.connection_close import ConnectionCloseMiddleware
 from api.middleware.elastic_headers import ElasticHeadersMiddleware
 from api.middleware.elastic_shaping import ElasticShapingMiddleware
 from api.middleware.es_content_type import ElasticContentTypeMiddleware
 from api.middleware.fault_injection import FaultInjectionMiddleware
+from api.middleware.graph_request_id import GraphRequestIdMiddleware
 from api.middleware.head_method import ES_HEAD_PATHS, HeadMethodMiddleware
 from api.middleware.json_charset import JsonCharsetMiddleware
 from api.middleware.kibana_api_version import KibanaApiVersionMiddleware
+from api.middleware.kibana_space import KibanaSpaceMiddleware
 from api.middleware.metrics import MetricsMiddleware
 from api.middleware.odata_properties import ODataPropertyMiddleware
 from api.middleware.proxy import RecordingProxyMiddleware
 from api.middleware.rate_limit import RateLimitMiddleware
 from api.middleware.request_logging import RequestLoggingMiddleware
+from api.middleware.s1_count_only import CountOnlyMiddleware
 from api.middleware.security_headers import SecurityHeadersMiddleware
 from api.middleware.splunk_field_filter import SplunkFieldFilterMiddleware
+from api.middleware.splunk_form_body import SplunkFormBodyMiddleware
 from api.middleware.splunk_headers import SplunkHeadersMiddleware
 from api.middleware.splunk_job_link import SplunkJobLinkMiddleware
 from api.middleware.splunk_namespace import SplunkNamespaceMiddleware
@@ -317,6 +326,9 @@ from api.routers.splunk import (
     splunk_inputs as splunk_inputs_router,
 )
 from api.routers.splunk import (
+    splunk_knowledge as splunk_knowledge_router,
+)
+from api.routers.splunk import (
     splunk_kvstore as splunk_kvstore_router,
 )
 from api.routers.splunk import (
@@ -340,7 +352,7 @@ from application.es_search.queries import (
 from application.sentinel.commands.edr_bridge import register_sentinel_bridge
 from application.splunk.commands.edr_bridge import register_bridge as register_splunk_bridge
 from config import API_PREFIX, APP_VERSION, CORS_ORIGINS, PERSIST_PATH
-from infrastructure import seed
+from infrastructure import housekeeping, seed
 from utils.cs_fql import FqlError
 from utils.entra_token_errors import AADSTS_MISSING_PARAMETER, build_token_error
 from utils.es_aggs import ESAggregationError
@@ -356,6 +368,7 @@ from utils.kibana_repeated_query import refuse_repeated_query_members
 from utils.logging import setup_logging
 from utils.mde_kql import KqlError
 from utils.mde_odata import ODataFilterError
+from utils.odata_paging import remember_request_url
 from utils.vendor_errors import (
     build_vendor_error,
     vendor_for_path,
@@ -380,7 +393,22 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         store._on_mutate = notify_mutation
     else:
         seed.generate_all()
-    yield
+    # Expired tokens, reaped jobs, idle sessions: what the products forget,
+    # forgotten on their schedule rather than kept for the life of the process.
+    tasks = [asyncio.create_task(housekeeping.run_periodically())]
+    if config.RESEED_INTERVAL_SECONDS > 0:
+        # Seed data is dated relative to when it was seeded; see config.
+        tasks.append(asyncio.create_task(
+            housekeeping.reseed_periodically(config.RESEED_INTERVAL_SECONDS),
+        ))
+    try:
+        yield
+    finally:
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with suppress(asyncio.CancelledError):
+                await task
     if pm is not None:
         pm.flush()
 
@@ -430,6 +458,10 @@ app.add_middleware(SplunkSortMiddleware)       # sort_key/sort_dir, name asc by 
 app.add_middleware(SplunkFieldFilterMiddleware)  # f= on Atom entry content
 app.add_middleware(SplunkPagingMiddleware)     # count/offset on Atom collections
 app.add_middleware(SplunkOutputModeMiddleware)  # renders Splunk XML around the routers
+# Outside the renderer, which reads `output_mode` out of a form body only when
+# the body says it is a form -- and splunklib's never says.
+app.add_middleware(SplunkFormBodyMiddleware)   # a type-less body is a form, as splunkd reads it
+app.add_middleware(CountOnlyMiddleware)        # S1 countOnly=true: the total, no objects
 # Outside the renderer, so it has the last word: the renderer writes its own
 # content type for the JSON form and would overwrite a charset set beneath it.
 app.add_middleware(JsonCharsetMiddleware)      # each product names the charset its own way
@@ -437,6 +469,7 @@ app.add_middleware(TokenCacheMiddleware)       # RFC 6749 §5.1 — a token answ
 app.add_middleware(ODataPropertyMiddleware)    # a $select/$filter/$orderby naming nothing is a 400
 app.add_middleware(ElasticShapingMiddleware)   # filter_path, pretty, X-Opaque-Id
 app.add_middleware(ElasticHeadersMiddleware)   # the header every Elasticsearch client checks for
+app.add_middleware(ArmRequestHeadersMiddleware)  # x-ms-request-id on every ARM answer
 app.add_middleware(SplunkHeadersMiddleware)    # Server/Vary/caching, and 304 on a fresh read
 # Inside the namespace rewrite, so a `/servicesNS/...` job is seen by its
 # `/services/...` path; outside the routes, so a 404 or 405 carries it too —
@@ -455,9 +488,14 @@ app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(KibanaApiVersionMiddleware)
 # Before routing: the cluster refuses the header without looking at the body.
 app.add_middleware(ElasticContentTypeMiddleware)
+# Before routing and before everything that reads a Kibana path: the spaces
+# plugin strips `/s/{space}` on request, ahead of every other handler.
+app.add_middleware(KibanaSpaceMiddleware)
 # Before routing, and before the namespace rewrite reads the path.
 app.add_middleware(TrailingSlashMiddleware)
 app.add_middleware(RateLimitMiddleware)
+# Outside the rate limiter and the OData check, so their refusals carry the ids too.
+app.add_middleware(GraphRequestIdMiddleware)  # request-id / client-request-id on Graph
 app.add_middleware(RequestLoggingMiddleware)
 app.add_middleware(HeadMethodMiddleware)   # HEAD -> GET, body stripped
 # Compression sits outside everything that rewrites a body, and outside the
@@ -466,6 +504,9 @@ app.add_middleware(HeadMethodMiddleware)   # HEAD -> GET, body stripped
 app.add_middleware(CompressionMiddleware)  # each product's own gzip policy
 app.add_middleware(BodyLimitMiddleware)    # outermost: 413 before any body is read
 app.add_middleware(MetricsMiddleware)         # outermost — runs first, captures all timings
+# Outside even the metrics, so a 413 from the body limit says it too: RFC 9112
+# §9.6's `close` echo, which uvicorn's httptools protocol does not send.
+app.add_middleware(ConnectionCloseMiddleware)
 
 
 @app.exception_handler(HTTPException)
@@ -1096,7 +1137,8 @@ for _mde_module in [
     mde_file_info_router,
     mde_users_router,
 ]:
-    app.include_router(_mde_module.router, prefix=MDE_PREFIX)
+    app.include_router(_mde_module.router, prefix=MDE_PREFIX,
+                       dependencies=[Depends(remember_request_url)])
 
 
 # Mock export data endpoint (SoftwareInventoryExport; no auth — SAS pre-signed)
@@ -1132,6 +1174,8 @@ for _es_module in [
     app.include_router(
         _es_module.router, prefix=KBN_PREFIX,
         dependencies=[
+            # A post-auth handler, ahead of Hapi's payload parsing.
+            Depends(refuse_stale_kbn_version),
             Depends(refuse_unreadable_content_type),
             Depends(refuse_repeated_query_members),
         ],
@@ -1203,6 +1247,7 @@ for _splunk_module in [
     splunk_alerts_router,
     splunk_catalog_router,
     splunk_catalogs_router,
+    splunk_knowledge_router,
     splunk_inputs_router,
 ]:
     app.include_router(_splunk_module.router, prefix=SPLUNK_PREFIX)
@@ -1266,7 +1311,9 @@ for _graph_module in [
     graph_defender_office_router,
     graph_service_health_router,
 ]:
-    app.include_router(_graph_module.router, prefix=GRAPH_PREFIX)
+    # The request URL is what an @odata.nextLink is built from (utils/odata_paging.py).
+    app.include_router(_graph_module.router, prefix=GRAPH_PREFIX,
+                       dependencies=[Depends(remember_request_url)])
 
 # ── Unmatched routes ─────────────────────────────────────────────────────────
 #

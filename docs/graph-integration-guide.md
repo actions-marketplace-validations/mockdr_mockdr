@@ -50,11 +50,125 @@ in both modes, because Entra does not support them for client credentials.
 The same applies to the `/mde` and `/sentinel` token endpoints, which mock the
 same Entra flow against the same tenant.
 
+### Client authentication, scope and discovery
+
+- The secret goes in the form body (`client_secret_post`) or in an
+  `Authorization: Basic` header (`client_secret_basic`), both of which Entra
+  accepts.
+- `scope` must be this API's `/.default` -- `https://graph.microsoft.com/.default`
+  here, `https://api.securitycenter.microsoft.com/.default` (or
+  `https://api.security.microsoft.com/.default`) on `/mde`. Anything else,
+  including another API's resource, is `400 invalid_scope` (AADSTS70011).
+- An unknown `client_id` is `400 unauthorized_client` (AADSTS700016); a known
+  one with the wrong secret is `401 invalid_client` (AADSTS7000215).
+- `GET /graph/{tenant}/v2.0/.well-known/openid-configuration` (and the same on
+  `/mde`, `/sentinel`) serves the discovery document MSAL and azure-identity
+  read first; its `token_endpoint` points back at the mount. Use
+  `https://<mock>/graph/<tenant>` as the authority in MSAL Python
+  (`instance_discovery=False`) and `authority="https://<mock>/graph"` with
+  `disable_instance_discovery=True` in azure-identity, since both otherwise
+  ask login.microsoftonline.com about the host. The document's `jwks_uri`
+  serves the key the tokens are signed with (see "The access token" below).
+- **The authority must be https.** MSAL Python refuses to build an http one
+  ("should consist of an https url") and azure-identity refuses it ("must be
+  a TLS protected (https) URL"); msgraph-sdk will not send a token over http
+  either, except to localhost. Run the mock with TLS — `uvicorn ...
+  --ssl-keyfile mock.key --ssl-certfile mock.crt`, see the README's "TLS,
+  which the Azure SDKs insist on" — and have the client trust the
+  certificate (`SSL_CERT_FILE` for httpx and aiohttp, `REQUESTS_CA_BUNDLE`
+  for requests).
+
+### The access token
+
+The access token is a signed JWT, as Entra's are
+([access token claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference)),
+so a connector that decodes it -- for `exp`, `tid`, `roles`, `appid` or `oid` --
+reads what it would read from Azure. It is a **v1.0** token on all three mounts:
+Graph, WindowsDefenderATP, Azure Resource Manager and Log Analytics accept v1.0,
+and Entra issues the version the resource asks for whichever endpoint the client
+called ([access tokens](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens),
+"Token ownership").
+
+| Claim | Value |
+| --- | --- |
+| header | `{"typ": "JWT", "alg": "RS256", "x5t": <kid>, "kid": <kid>}` |
+| `aud` | the resource the scope named, `/.default` removed: `https://graph.microsoft.com`, `https://api.securitycenter.microsoft.com` (or whichever Defender identifier was asked for), `https://management.azure.com/`, `https://api.loganalytics.io` |
+| `iss`, `idp` | `https://sts.windows.net/{tid}/` (the v1.0 issuer) |
+| `iat`, `nbf` | five minutes before issue, as Entra backdates them |
+| `exp` | issue time + `expires_in` (3599 on `/graph` and `/mde`, 3600 on `/sentinel`) |
+| `appid` | the client ID; `appidacr` is `"1"` (client secret) |
+| `idtyp` | `"app"` |
+| `oid`, `sub` | the client's service principal: a GUID derived from tenant and client ID, the same in every process and after every reset |
+| `roles` | the client's application permissions (below); absent on ARM and Log Analytics tokens |
+| `tid` | the client's tenant |
+| `uti` | a per-token identifier |
+| `ver` | `"1.0"` |
+
+**`roles`.** The seeded clients have no consent record, so their permissions
+are derived from what the mock already lets each one do -- its role (who may
+write) and, on Graph, its plan (what the feature gates open):
+
+| Mount | Client | `roles` |
+| --- | --- | --- |
+| `/graph` | every client | `Application.Read.All`, `AuditLog.Read.All`, `Device.Read.All`, `Directory.Read.All`, `Group.Read.All`, `Mail.Read`, `Policy.Read.All`, `User.Read.All` |
+| | plan2, defender_for_business | + `SecurityAlert.Read.All`, `SecurityIncident.Read.All`, `DeviceManagementManagedDevices.Read.All` |
+| | plan2 | + `ThreatHunting.Read.All`, `SecurityEvents.Read.All`, `IdentityRiskyUser.Read.All`, `AttackSimulation.Read.All` |
+| | contributor, owner | `ReadWrite` in place of `Read` for mail, alerts, incidents, risky users and managed devices, + `DeviceManagementManagedDevices.PrivilegedOperations.All` where managed devices are open |
+| | owner | `ReadWrite.All` for applications, directory, groups and users, + `Policy.ReadWrite.ConditionalAccess` |
+| `/mde` | viewer | `AdvancedQuery.Read.All`, `Alert.Read.All`, `File.Read.All`, `Ip.Read.All`, `Machine.Read.All`, `Score.Read.All`, `SecurityRecommendation.Read.All`, `Software.Read.All`, `URL.Read.All`, `User.Read.All`, `Vulnerability.Read.All` |
+| | analyst | the viewer's with `Alert.ReadWrite.All`, + `Machine.CollectForensics`, `Machine.Isolate`, `Machine.RestrictExecution`, `Machine.Scan`, `Machine.StopAndQuarantine`, `Ti.ReadWrite.All` |
+| | admin | the analyst's with `Machine.ReadWrite.All`, + `Machine.LiveResponse`, `Machine.Offboard` |
+| `/sentinel` | any | none: ARM and Log Analytics authorize an application by Azure RBAC |
+
+The names are the APIs' own (the Graph permissions reference; each Defender API
+page's Permissions table). The claim describes the client and decides nothing:
+the mounts still authorize by the role and plan stored with the token, so
+`POST /_dev/graph/plan` changes what a token may do but not the `roles` it was
+minted with.
+
+**The signing key** is RSA-2048 in a self-signed certificate, generated when
+the process mints its first token and kept until it exits. It is never written
+anywhere -- not to `MOCKDR_PERSIST`, not to `/_dev/export`. Its public half is
+served at `/{mount}/{tenant}/discovery/v2.0/keys` in Entra's keys-document shape
+(`kty`, `use`, `kid`, `x5t`, `n`, `e`, `x5c`, `cloud_instance_name`, `issuer`);
+the one key signs for all three mounts.
+
+The token store, not the signature, decides whether a token is accepted, as
+before: a correctly signed token the mock never issued is refused, and a token
+persisted across a restart is still accepted although it no longer verifies
+against the new process's key -- as a token signed with a key Entra has since
+rolled would not. Two differences from Azure: Graph's real tokens carry a
+`nonce` header that makes them unverifiable outside Graph, and the mock's
+verify like any other; and the issuer of the mock's keys document is the mock's
+own v2.0 discovery issuer, while the tokens name the v1.0
+`https://sts.windows.net/{tid}/` -- the same split Entra's own v2.0 documents
+show.
+
+### msgraph-sdk
+
+```python
+from azure.identity.aio import ClientSecretCredential
+from msgraph import GraphServiceClient
+
+cred = ClientSecretCredential(
+    "a1b2c3d4-e5f6-7890-abcd-ef1234567890", "graph-mock-admin-client",
+    "graph-mock-admin-secret", authority="https://127.0.0.1:8001/graph",
+    disable_instance_discovery=True)
+client = GraphServiceClient(credentials=cred, scopes=["https://graph.microsoft.com/.default"])
+client.request_adapter.base_url = "https://127.0.0.1:8001/graph/v1.0"
+```
+
+`PageIterator` follows the mock's `@odata.nextLink`; `runHuntingQuery` takes
+the SDK's `RunHuntingQueryPostRequestBody(query=..., timespan=...)`; errors
+raise `ODataError` with the status and Graph's error code, as against Graph.
+
 ### $count
 
-`$count=true` requires the `ConsistencyLevel: eventual` header on directory
-objects, as real Graph does; without it the request is refused with
-`400 Request_UnsupportedQuery` rather than silently answered.
+`$count=true` on directory objects needs the `ConsistencyLevel: eventual`
+header, as real Graph does; without it Graph silently ignores the parameter
+and so does the mock (no `@odata.count`). Intune's `managedDevices` does not
+ignore it: `$count=true` there without the header is
+`400 Request_UnsupportedQuery`.
 
 ## Quick Start
 
@@ -111,7 +225,7 @@ Different OAuth clients are associated with different license plans. Endpoints t
   "error": {
     "code": "Authorization_RequestDenied",
     "message": "This feature requires a higher license tier. Current plan: plan1. Required: plan2.",
-    "innerError": { "date": "...", "request-id": "..." }
+    "innerError": { "date": "...", "request-id": "...", "client-request-id": "..." }
   }
 }
 ```
@@ -137,6 +251,7 @@ Different OAuth clients are associated with different license plans. Endpoints t
 # Plan 1 token — should get 403 on hunting
 P1_TOKEN=$(curl -s -X POST http://localhost:8001/graph/oauth2/v2.0/token \
   -d "client_id=graph-mock-p1-client&client_secret=graph-mock-p1-secret&grant_type=client_credentials" \
+  -d "scope=https://graph.microsoft.com/.default" \
   | jq -r .access_token)
 
 # Users: 200 OK (any plan)
@@ -161,19 +276,36 @@ All list endpoints support standard OData query parameters:
 | `$filter` | `?$filter=severity eq 'high'` | Filter by field values |
 | `$select` | `?$select=displayName,id` | Return only specified fields |
 | `$top` | `?$top=10` | Page size (max 999) |
-| `$skip` | `?$skip=20` | Offset pagination |
+| `$skip` | `?$skip=20` | Offset pagination, where the API documents it (security, Intune, mail). Directory objects (users, groups, applications, service principals, directory roles, administrative units, organization) refuse it with `400 Request_BadRequest` and page by `$skiptoken`, as Graph does |
 | `$orderby` | `?$orderby=createdDateTime desc` | Sort results |
-| `$search` | `?$search="displayName:John"` | Full-text search |
-| `$count` | `?$count=true` | Include total count (requires `ConsistencyLevel: eventual` header) |
+| `$search` | `?$search="displayName:John"` | Full-text search. On users and groups it needs the `ConsistencyLevel: eventual` header, or Graph answers `400 Request_UnsupportedQuery` |
+| `$count` | `?$count=true` | Include total count. On directory objects it needs `ConsistencyLevel: eventual`; without it the parameter is silently ignored, as Graph documents |
+
+Directory queries that Graph serves only as [advanced queries](https://learn.microsoft.com/en-us/graph/aad-advanced-queries)
+-- `$filter` with `endsWith`, `ne` or `not`, and `$filter` with `$orderby` on
+users and groups -- need both `ConsistencyLevel: eventual` and `$count=true`;
+without them the mock answers `400 Request_UnsupportedQuery` like Graph.
 
 ### $count Example
 
 ```bash
+TOKEN=$(curl -s -X POST http://localhost:8001/graph/oauth2/v2.0/token \
+  -d "client_id=graph-mock-admin-client&client_secret=graph-mock-admin-secret&grant_type=client_credentials" \
+  -d "scope=https://graph.microsoft.com/.default" \
+  | jq -r .access_token)
+
 curl -H "Authorization: Bearer $TOKEN" \
   -H "ConsistencyLevel: eventual" \
   "http://localhost:8001/graph/v1.0/deviceManagement/managedDevices?\$count=true&\$top=1"
 # Response includes: "@odata.count": 66
 ```
+
+### Paging
+
+Follow `@odata.nextLink` verbatim. It is an absolute URL on the host and mount
+you called, carrying every query parameter of the original request with only
+the page cursor (`$skip` or `$skiptoken`) advanced -- the same contract as
+https://learn.microsoft.com/en-us/graph/paging.
 
 ## API Coverage
 

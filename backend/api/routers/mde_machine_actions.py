@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from api.mde_auth import require_mde_auth
 from application.mde_machine_actions import queries as action_queries
+from utils.mde_filterable import refuse_unfilterable
 from utils.mde_response import build_mde_error_response
 
 router = APIRouter(tags=["MDE Machine Actions"])
@@ -17,12 +18,16 @@ router = APIRouter(tags=["MDE Machine Actions"])
 @router.get("/api/machineactions")
 def list_machine_actions(
     filter_str: str = Query(None, alias="$filter"),
-    top: int = Query(50, alias="$top", ge=1, le=1000),
+    # "$top with max value of 10,000" (get-machineactions-collection on learn.microsoft.com/en-us/
+    # defender-endpoint/api/); the cap was 1000. No default page size is
+    # documented, so the default stays 50.
+    top: int = Query(50, alias="$top", ge=1, le=10000),
     skip: int = Query(0, alias="$skip", ge=0),
     orderby: str = Query(None, alias="$orderby"),
     _: dict = Depends(require_mde_auth),
 ) -> dict:
     """List all machine actions with optional OData query parameters."""
+    refuse_unfilterable(filter_str, "machineactions")
     return action_queries.list_machine_actions(filter_str, top, skip, orderby)
 
 

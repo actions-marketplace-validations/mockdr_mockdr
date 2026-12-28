@@ -7,7 +7,8 @@ from infrastructure.seeders.graph.graph_shared import graph_uuid
 from repository.graph.channel_message_repo import graph_channel_message_repo
 from repository.graph.channel_repo import graph_channel_repo
 from repository.graph.team_repo import graph_team_repo
-from utils.graph_response import build_graph_list_response
+from utils.graph_response import build_graph_list_response, graph_page
+from utils.odata_paging import page_link
 from utils.serde import record_dict
 
 
@@ -22,16 +23,22 @@ def _strip_internal(record: dict) -> dict:
     return result
 
 
-def list_teams() -> dict:
+def list_teams(top: int = 100, skip: int = 0) -> dict:
     """Return all teams.
+
+    Args:
+        top:  ``$top`` -- how many to return.
+        skip: ``$skip`` -- how many to pass over first.
 
     Returns:
         OData list response dict.
     """
     records = [record_dict(t) for t in graph_team_repo.list_all()]
+    page, next_link = graph_page(records, top, skip, resource="teams")
     return build_graph_list_response(
-        value=records,
+        value=page,
         context="https://graph.microsoft.com/v1.0/$metadata#teams",
+        next_link=next_link,
     )
 
 
@@ -50,11 +57,13 @@ def get_team(team_id: str) -> dict | None:
     return record_dict(team)
 
 
-def list_channels(team_id: str) -> dict:
+def list_channels(team_id: str, top: int = 100, skip: int = 0) -> dict:
     """Return channels for a team.
 
     Args:
         team_id: The team's ``id``.
+        top:  ``$top`` -- how many to return.
+        skip: ``$skip`` -- how many to pass over first.
 
     Returns:
         OData list response dict.
@@ -67,9 +76,12 @@ def list_channels(team_id: str) -> dict:
             continue
         records.append(_strip_internal(d))
 
+    page, next_link = graph_page(
+        records, top, skip, resource="teams/{team_id}/channels")
     return build_graph_list_response(
-        value=records,
+        value=page,
         context=f"https://graph.microsoft.com/v1.0/$metadata#teams('{team_id}')/channels",
+        next_link=next_link,
     )
 
 
@@ -100,12 +112,9 @@ def list_channel_messages(
 
     total = len(records)
     page = records[skip : skip + top]
-    next_link = (
-        "https://graph.microsoft.com/v1.0/"
-        f"teams/{team_id}/channels/{channel_id}/"
-        f"messages?$skip={skip + top}"
-        if skip + top < total
-        else None
+    next_link = page_link(
+        skip + top, total,
+        fallback=f"https://graph.microsoft.com/v1.0/teams/{team_id}/channels/{channel_id}/messages",
     )
     return build_graph_list_response(
         value=page,

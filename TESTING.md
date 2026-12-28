@@ -213,6 +213,7 @@ backend/tests/
 - All fixtures use the **in-memory store** seeded by `infrastructure.seed.generate_all()` — never a live or persistent store.
 - Fixtures must be **idempotent**: running twice produces identical state (`random.seed(42)` + `Faker.seed(42)` guarantees this).
 - No fixture may share mutable state between tests (no module-scoped mutable objects).
+- `generate_all()` (what `fresh_seed` calls) is a cold start: it cancels a running playbook and clears issued tokens and sessions too. `POST /_dev/reset` — what an external suite calls between tests on one session-scoped server (ADR-013) — re-seeds the same way but keeps issued OAuth tokens and Splunk sessions, so an SDK's cached token stays valid; it also turns fault injection off.
 - Fixtures modeling domain entities must respect the full domain dataclass schema — no stripped-down dicts.
 
 ```python
@@ -584,12 +585,24 @@ jobs:
     needs: [backend-quality]
     steps:
       - python scripts/field_drift.py --require-spec   # S1 responses vs the 2.1 swagger
+
+  audits:
+    needs: [backend-quality]
+    steps:
+      - python scripts/<each of them>.py       # the count and the map: scripts/README.md
 ```
+
+The audits job is the one that grows. Listing a handful of its scripts here
+went stale the moment it did — it was five in this file and thirty-two in
+the workflow — so the count and the map live in `scripts/README.md`, which
+is checked against `ci.yml` rather than remembered.
 
 The remaining jobs (secret scanning, Docker build, Trivy, SBOM) gate the
 image. What runs before a release but not in CI — the conformance harness,
-`schema_drift.py`, `load_test.py` — is listed with the release checklist in
-`scripts/README.md`.
+`load_test.py`, the two `schema_drift.py` mounts that need a fetched
+reference — is listed with the release checklist in `scripts/README.md`.
+`mutation_probe.py` measures the gates themselves and is slow enough to
+belong in a quiet hour rather than on a push.
 
 **There is no `--allow-no-tests` flag. There is no `|| true` after any quality command.**
 
@@ -631,6 +644,44 @@ You are operating in a production codebase. The following instructions override 
 6. **Do not simplify test infrastructure to save time.** If the conftest fixture is complex, it is complex for a reason. The `fresh_seed` / `autouse` pattern ensures test isolation — do not remove it.
 
 7. **The Mathematician lens applies here.** Every invariant documented in this file (internal field stripping, vendor-specific response envelope correctness, seed determinism, auth rejection semantics) must have a corresponding proof-by-test. Empirical coverage is not a substitute for boundary-condition completeness.
+
+---
+
+## 9. Using mockdr from Another Test Suite
+
+`mockdr.testing` (ADR-013) gives an external pytest suite a live mock on a
+free port and a typed client for it. It starts the whole app (`main:app`), so
+installing it installs the server: every backend package, the JSON fixtures
+the routes answer from, and the three vendor references the app reads at run
+time (Graph's and Defender's enum order and property lists), which
+`backend/setup.py` copies in from `data/vendor-specs/`.
+
+Install from a checkout, with the `testing` extra (pytest), pinned to the
+versions the mock was measured with:
+
+<!-- doc-examples: skip installs packages into the caller's environment; exercised by hand into a throwaway venv before a release -->
+```bash
+pip install -r backend/requirements.txt "./backend[testing]"
+```
+
+Without `-r backend/requirements.txt` pip resolves the newest FastAPI and
+Starlette, and Starlette 1.8 adds a `Vary: Origin` to every answer, which
+neither splunkd nor Elasticsearch sends.
+
+Then, in the suite's own `conftest.py`:
+
+<!-- doc-examples: skip a pytest conftest for another project; exercised by tests/integration/api/test_public_testing_fixture.py -->
+```python
+from mockdr.testing import MockdrClient, mockdr_server  # noqa: F401 - the fixture
+
+def test_agents(mockdr_server: MockdrClient) -> None:
+    assert mockdr_server.get("/agents")["pagination"]["totalItems"] > 0
+```
+
+`mockdr_server` is session-scoped: call `mockdr_server.reset()` between tests
+that write. The other mounts (`/cs`, `/mde`, `/graph`, `/sentinel`, `/xdr`,
+`/splunk`, `/elastic`, `/kibana`) are on the same host and port. The build
+configuration itself is held by `backend/tests/unit/test_packaging.py`.
 
 ---
 

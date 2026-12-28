@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from fnmatch import fnmatch
 from typing import Any
 
+from utils.numbers import as_float
 from utils.splunk.spl_expr import (
     SPLExprError,
     evaluate,
@@ -25,7 +26,13 @@ from utils.splunk.spl_expr import (
     parse_search,
     parse_where,
 )
-from utils.splunk.spl_functions import json_path, one_or_many, values_of
+from utils.splunk.spl_functions import (
+    MAX_MV_TOTAL,
+    MV_BUDGET,
+    json_path,
+    one_or_many,
+    values_of,
+)
 from utils.splunk.spl_parser import (
     SPLCommand,
     SPLQuery,
@@ -33,6 +40,13 @@ from utils.splunk.spl_parser import (
     parse_sort_keys,
 )
 from utils.splunk.spl_regex import REGEX, REX, compile_client_regex
+from utils.splunk.spl_sources import (
+    MESSAGES,
+    SOURCES,
+    SUBSEARCH_COUNT,
+    TIME_WINDOW,
+    SearchSources,
+)
 
 __all__ = [
     "aggregation_aliases",
@@ -66,6 +80,11 @@ def _command_label(name: str) -> str:
 
 def _failure_text(command: SPLCommand, exc: Exception) -> str:
     """Word a command failure the way splunkd words it."""
+    from utils.splunk.spl_data_cmds import SubsearchFailedError
+
+    if isinstance(exc, SubsearchFailedError):
+        # A subsearch's failure is reported in its own words.
+        return str(exc)
     if isinstance(exc, OptionError):
         return f"Error in '{exc.subject}': {exc}" if exc.subject else str(exc)
     subject = _command_label(command.name)
@@ -88,8 +107,22 @@ def _failure_text(command: SPLCommand, exc: Exception) -> str:
     return f"Error in {subject}: {exc}"
 
 
-def execute_pipeline(rows: Rows, query: SPLQuery) -> tuple[Rows, list[dict[str, str]]]:
+def execute_pipeline(
+    rows: Rows,
+    query: SPLQuery,
+    sources: SearchSources | None = None,
+    time_window: tuple[float, float] = (0.0, 0.0),
+) -> tuple[Rows, list[dict[str, str]]]:
     """Run *query*'s commands over *rows*, in order.
+
+    Args:
+        rows:        The events the search clause selected.
+        query:       The parsed search.
+        sources:     What ``lookup``, ``inputlookup``, ``tstats`` and
+                     ``append`` read; without it they fail as a search with
+                     no data would.
+        time_window: The dispatch window as epoch seconds (0 for open), which
+                     a command that reads the index itself honours.
 
     Returns:
         The resulting rows and any messages produced along the way, each with
@@ -108,22 +141,40 @@ def execute_pipeline(rows: Rows, query: SPLQuery) -> tuple[Rows, list[dict[str, 
     messages: list[dict[str, str]] = [
         {"type": "WARN", "text": text} for text in query.errors
     ]
+    budget = MV_BUDGET.set(MAX_MV_TOTAL)
+    bound = SOURCES.set(sources)
+    window = TIME_WINDOW.set(time_window)
+    reported = MESSAGES.set(messages)
+    # The outermost search starts the count its subsearches share.
+    counted = SUBSEARCH_COUNT.set([0]) if SUBSEARCH_COUNT.get() is None else None
+    try:
+        return _run_commands(rows, query, messages)
+    finally:
+        if counted is not None:
+            SUBSEARCH_COUNT.reset(counted)
+        MESSAGES.reset(reported)
+        TIME_WINDOW.reset(window)
+        SOURCES.reset(bound)
+        MV_BUDGET.reset(budget)
 
+
+def _run_commands(
+    rows: Rows, query: SPLQuery, messages: list[dict[str, str]],
+) -> tuple[Rows, list[dict[str, str]]]:
+    """The body of ``execute_pipeline``, once the search is known to run."""
     # The search clause is the first stage of the pipeline. Applying it here
     # keeps selection and the commands in one place, so the two cannot drift.
     if query.search_expr is not None:
         rows = [r for r in rows if evaluate(query.search_expr, r, mode="search")]
 
     for position, command in enumerate(query.commands):
-        if command.name == "makeresults" and (
-            position or query.search_expr is not None
-        ):
+        if _must_lead(command) and (position or query.search_expr is not None):
             # A generating command produces the rows; it cannot follow rows
             # that already exist.
             messages.append({
                 "type": "FATAL",
                 "text": (
-                    "Error in 'makeresults' command: This command must be "
+                    f"Error in '{command.name}' command: This command must be "
                     "the first command of a search."
                 ),
             })
@@ -131,7 +182,7 @@ def execute_pipeline(rows: Rows, query: SPLQuery) -> tuple[Rows, list[dict[str, 
         if not command.arg.strip() and command.name in _NO_ARGUMENT:
             messages.append({"type": "FATAL", "text": _NO_ARGUMENT[command.name]})
             return [], messages
-        handler = _HANDLERS.get(command.name)
+        handler = _HANDLERS.get(command.name) or _data_handlers().get(command.name)
         if handler is None:  # pragma: no cover - parser filters these out
             messages.append({
                 "type": "FATAL", "text": f"Unknown search command '{command.name}'.",
@@ -142,10 +193,45 @@ def execute_pipeline(rows: Rows, query: SPLQuery) -> tuple[Rows, list[dict[str, 
             rows = handler(rows, command)
             if command.name == "table" and before and not rows:
                 messages.append({"type": "INFO", "text": "No matching fields exist."})
-        except (SPLExprError, ValueError, TypeError, KeyError, IndexError) as exc:
+        # ArithmeticError: `pow(10, 1000)` and `exp(100000)` overflow a
+        # float, and answered 500 with nothing from the search.
+        except (
+            SPLExprError, ValueError, TypeError, KeyError, IndexError, ArithmeticError,
+        ) as exc:
             messages.append({"type": "FATAL", "text": _failure_text(command, exc)})
             return [], messages
     return rows, messages
+
+
+def _data_handlers() -> dict[str, Callable[[Rows, SPLCommand], Rows]]:
+    """The commands that read lookups, the index or a subsearch.
+
+    They live in their own module, which builds on this one's helpers, so it
+    is imported when a search first needs it rather than at the top.
+    """
+    from utils.splunk.spl_data_cmds import HANDLERS
+
+    return HANDLERS
+
+
+def _must_lead(command: SPLCommand) -> bool:
+    """Whether *command* generates rows and so must begin the search.
+
+    ``inputlookup append=true`` and ``tstats prestats=true append=true`` add
+    to the rows already there instead, and may come later.
+    """
+    if command.name == "makeresults":
+        return True
+    from utils.splunk.spl_data_cmds import inputlookup_appends, tstats_appends
+
+    if command.name == "inputlookup":
+        return not inputlookup_appends(command.arg)
+    if command.name == "tstats":
+        try:
+            return not tstats_appends(command.arg)
+        except ValueError:
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -257,17 +343,44 @@ def expand_fields(patterns: list[str], rows: list[dict[str, Any]]) -> list[str]:
 
 
 def _cmd_rename(rows: Rows, command: SPLCommand) -> Rows:
+    """Rename fields; ``*`` in a name matches any run of characters.
+
+    ``rename Processes.* AS *`` drops a data model's dataset prefix, which is
+    what the CIM's ``drop_dm_object_name`` macro expands to: each ``*`` in
+    the new name takes what the matching ``*`` in the old one matched.
+    """
     mapping: dict[str, str] = {}
+    patterns: list[tuple[re.Pattern[str], str]] = []
     for clause in command.arg.split(","):
         match = re.match(r'\s*"?([^"]+?)"?\s+as\s+"?([^"]+?)"?\s*$', clause, re.I)
-        if match:
-            mapping[match.group(1)] = match.group(2)
-    if not mapping:
+        if not match:
+            continue
+        old, new = match.group(1), match.group(2)
+        if "*" in old:
+            # Lazy groups between literal parts: field names are short, and
+            # a name with several stars still matches in one linear pass per
+            # star.
+            regex = "(.*?)".join(re.escape(part) for part in old.split("*"))
+            patterns.append((re.compile(regex + r"\Z", re.DOTALL), new))
+        else:
+            mapping[old] = new
+    if not mapping and not patterns:
         return rows
-    return [
-        {mapping.get(key, key): value for key, value in row.items()}
-        for row in rows
-    ]
+
+    def renamed(key: str) -> str:
+        if key in mapping:
+            return mapping[key]
+        for pattern, new in patterns:
+            found = pattern.match(key)
+            if found:
+                parts = new.split("*")
+                groups = [*found.groups(), *[""] * len(parts)]
+                return parts[0] + "".join(
+                    g + p for g, p in zip(groups, parts[1:], strict=False)
+                )
+        return key
+
+    return [{renamed(key): value for key, value in row.items()} for row in rows]
 
 
 # ---------------------------------------------------------------------------
@@ -349,6 +462,8 @@ def _cmd_mvexpand(rows: Rows, command: SPLCommand) -> Rows:
             continue
         values = values_of(row[field])
         for value in values[:limit] if limit else values:
+            if len(out) >= MAX_EXPANDED_ROWS:
+                return out
             out.append({**row, field: value})
     return out
 
@@ -488,7 +603,7 @@ def _convert_value(kind: str, value: Any, timeformat: str) -> Any:
             seconds = seconds * 60 + float(part)
         return _shrink(seconds)
     if kind == "ctime":
-        moment = _as_float(text)
+        moment = as_float(text)
         if moment is None:
             return None
         return datetime.fromtimestamp(moment, tz=UTC).strftime(timeformat)
@@ -503,7 +618,7 @@ def _convert_value(kind: str, value: Any, timeformat: str) -> Any:
 
 
 def _as_float_or_none(text: str) -> float | int | None:
-    number = _as_float(text)
+    number = as_float(text)
     return _shrink(number) if number is not None else None
 
 
@@ -583,13 +698,13 @@ def _cmd_bin(rows: Rows, command: SPLCommand) -> Rows:
         msg = "You must specify a field to discretize."
         raise ValueError(msg)
 
-    numbers = [n for n in (_as_float(r.get(field)) for r in rows) if n is not None]
+    numbers = [n for n in (as_float(r.get(field)) for r in rows) if n is not None]
     span, is_time, decimals = _bin_span(options, numbers)
     target = options.get("as", field)
 
     out: Rows = []
     for row in rows:
-        value = _as_float(row.get(field))
+        value = as_float(row.get(field))
         if value is None:
             out.append(dict(row))
             continue
@@ -673,7 +788,7 @@ def _time_ordered(rows: Rows) -> bool:
     ``makeresults`` are refused there even though their times do not fall —
     the one corner of this option mockdr does not imitate.
     """
-    stamps = [_as_float(r.get("_time")) for r in rows]
+    stamps = [as_float(r.get("_time")) for r in rows]
     if any(s is None for s in stamps):
         return False
     ordered = [s for s in stamps if s is not None]
@@ -733,8 +848,8 @@ def _cmd_streamstats(rows: Rows, command: SPLCommand) -> Rows:
         if span:
             # The far edge is open: with events an hour apart, a one-hour
             # window holds only the event itself (measured).
-            edge = (_as_float(row.get("_time")) or 0.0) - span
-            pool = [r for r in pool if (_as_float(r.get("_time")) or 0.0) > edge]
+            edge = (as_float(row.get("_time")) or 0.0) - span
+            pool = [r for r in pool if (as_float(r.get("_time")) or 0.0) > edge]
 
         computed = dict(row)
         computed.update(_aggregated(aggs, pool))
@@ -769,6 +884,16 @@ _FALSE_WORDS = frozenset({"false", "f", "no", "0"})
 #: A non-negative integer as splunkd reads it: `+2` and `02` pass, `1.5`,
 #: `-1` and ` 2 ` do not.
 _COUNT_RE = re.compile(r"\+?\d+")
+
+#: The most rows ``makeresults`` generates: limits.conf ``[makeresults]
+#: maxresultrows``, 50,000 by default.
+MAX_GENERATED_ROWS = 50_000
+
+#: The most rows ``mvexpand`` produces. splunkd stops expanding when the
+#: command reaches limits.conf ``[mvexpand] max_mem_usage_mb`` (500 MB);
+#: a row count stands in for that here, sized so one search cannot hold a
+#: worker for seconds.
+MAX_EXPANDED_ROWS = 100_000
 
 _INLINE_PAIR = (
     "You must specify both 'format' and 'data' arguments for 'makeresults' "
@@ -929,7 +1054,10 @@ def _cmd_makeresults(_rows: Rows, command: SPLCommand) -> Rows:
     row: dict[str, Any] = {"_time": float(int(current_time()))}
     if "annotate" in options and _boolean_option("annotate", options["annotate"]):
         row["splunk_server"] = SPLUNK_SERVER
-    return [dict(row) for _ in range(int(raw_count))]
+    # limits.conf caps what makeresults generates at `maxresultrows`, 50,000
+    # by default. Uncapped, `count=100000000` built every row in memory
+    # before answering — one request could take the process down.
+    return [dict(row) for _ in range(min(int(raw_count), MAX_GENERATED_ROWS))]
 
 
 def _cmd_eval(rows: Rows, command: SPLCommand) -> Rows:
@@ -1145,7 +1273,7 @@ def _cmd_timechart(rows: Rows, command: SPLCommand) -> Rows:
 
     buckets: OrderedDict[float, Rows] = OrderedDict()
     for row in rows:
-        stamp = _as_float(row.get("_time"))
+        stamp = as_float(row.get("_time"))
         bucket = (stamp // span) * span if stamp is not None else 0.0
         buckets.setdefault(bucket, []).append(row)
 
@@ -1266,7 +1394,7 @@ def _aggregate(func: str, field: str, rows: Rows) -> Any:
         timed = [r for r in rows if r.get(field) is not None]
         if not timed:
             return _ABSENT
-        by_time = sorted(timed, key=lambda r: _as_float(r.get("_time")) or 0.0)
+        by_time = sorted(timed, key=lambda r: as_float(r.get("_time")) or 0.0)
         return by_time[0 if name == "earliest" else -1].get(field)
 
     if name == "mode":
@@ -1276,7 +1404,7 @@ def _aggregate(func: str, field: str, rows: Rows) -> Any:
         best = max(counts.values())
         return sorted(v for v, c in counts.items() if c == best)[0]
 
-    numbers = [n for n in (_as_float(v) for v in values) if n is not None]
+    numbers = [n for n in (as_float(v) for v in values) if n is not None]
     if name in ("min", "max"):
         if numbers:
             # A number wins over text: over 1, "a" and 3, `max` is 3.
@@ -1444,14 +1572,6 @@ def _split_eval_clauses(arg: str) -> list[str]:
     return [c for c in clauses if c.strip()]
 
 
-def _as_float(value: Any) -> float | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
 
 def _shrink(value: float) -> float | int:
     return int(value) if float(value).is_integer() else round(value, 6)
@@ -1466,7 +1586,7 @@ def _sorter(field: str) -> Callable[[dict[str, Any]], tuple[int, float, str]]:
 
 def _sort_key(value: Any) -> tuple[int, float, str]:
     """Sort numerically when possible, so "20" precedes "120"."""
-    number = _as_float(value)
+    number = as_float(value)
     if number is not None:
         return (0, number, "")
     return (1, 0.0, str(value if value is not None else ""))

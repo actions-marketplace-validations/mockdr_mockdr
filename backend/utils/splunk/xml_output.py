@@ -22,11 +22,13 @@ _ATOM_NS = (
 _HEADER = '<?xml version="1.0" encoding="UTF-8"?>\n'
 
 
-def render_splunk_xml(payload: object) -> str:
+def render_splunk_xml(payload: object, *, bare_entry: bool = False) -> str:
     """Render a Splunk JSON response body as the XML splunkd would return.
 
     Args:
-        payload: Decoded JSON body produced by a Splunk router.
+        payload:    Decoded JSON body produced by a Splunk router.
+        bare_entry: Render a one-entry feed as the ``<entry>`` document
+                    splunkd answers a single search job with.
 
     Returns:
         XML document string.
@@ -34,6 +36,9 @@ def render_splunk_xml(payload: object) -> str:
     if isinstance(payload, dict):
         if "sessionKey" in payload:
             return _render_session_key(str(payload["sessionKey"]))
+        entries = payload.get("entry")
+        if bare_entry and isinstance(entries, list) and len(entries) == 1:
+            return _render_bare_entry(entries[0])
         if "entry" in payload:
             return _render_feed(payload)
         # The results envelope always carries a `messages` key, so testing for
@@ -43,6 +48,8 @@ def render_splunk_xml(payload: object) -> str:
             return _render_results(payload)
         if "messages" in payload:
             return _render_messages(payload["messages"])
+        if set(payload) == {"sid"}:
+            return _render_sid(str(payload["sid"]))
     return _HEADER + f"<response>{_render_value(payload)}</response>"
 
 
@@ -53,6 +60,19 @@ def render_splunk_xml(payload: object) -> str:
 def _render_session_key(session_key: str) -> str:
     """Render the ``/services/auth/login`` response."""
     return _HEADER + f"<response>\n  <sessionKey>{escape(session_key)}</sessionKey>\n</response>"
+
+
+def _render_sid(sid: str) -> str:
+    """Render a dispatched job's ``<response><sid>`` document.
+
+    splunkd answers ``POST /services/search/jobs`` with ``<response><sid>…
+    </sid></response>``, and splunklib's ``Jobs.create`` reads it as
+    ``_load_sid(response)`` -> ``_load_atom(response).response.sid``. The
+    generic renderer wrapped the sid in ``<s:dict>`` -- under a prefix the
+    document never declares, so the answer was not even well-formed XML and
+    every ``jobs.create()`` died in the parser.
+    """
+    return _HEADER + f"<response>\n  <sid>{escape(sid)}</sid>\n</response>"
 
 
 def _render_messages(messages: object) -> str:
@@ -97,17 +117,63 @@ def _render_feed(payload: dict) -> str:
     return "".join(parts)
 
 
+def _render_bare_entry(entry: object) -> str:
+    """Render one entry as a document of its own, the root ``<entry>``.
+
+    That is how splunkd answers ``GET /services/search/jobs/{sid}`` in XML,
+    and splunklib's ``Job`` depends on it: it overrides
+    ``_load_atom_entry`` with ``_load_atom(response).entry``, which reads the
+    *root* element's name, where every other entity searches a feed for its
+    entries (``splunklib/client.py``, ``Job._load_atom_entry``). Served as a
+    feed, every ``job.is_done()`` raised ``AttributeError: entry`` -- a job
+    could be dispatched and never polled.
+    """
+    body = _render_entry(entry)
+    if not body:
+        return _HEADER + "<entry/>"
+    inner = body.removeprefix("  <entry>\n").removesuffix("  </entry>\n")
+    return _HEADER + f"<entry {_ATOM_NS}>\n" + inner + "</entry>"
+
+
 def _render_entry(entry: object) -> str:
-    """Render one Atom ``<entry>``."""
+    """Render one Atom ``<entry>``.
+
+    splunkd's entry carries its ``<link>``s, the ``alternate`` first and the
+    ``<author>`` after it, and the entity's ACL inside its content as
+    ``eai:acl`` -- the JSON form lifts that out to ``acl`` and leaves
+    ``eai:acl`` null in the content. This rendered title, id, updated and
+    content alone, and splunklib, which reads Atom unless told otherwise,
+    could not list a single collection: ``Collection.list()`` builds every
+    entity from ``state.links.alternate`` (``splunklib/client.py``,
+    ``_entity_path``) and raised ``AttributeError: alternate`` on the first.
+    """
     if not isinstance(entry, dict):
         return ""
-    content = _render_value(entry.get("content", {}))
+    raw = entry.get("content", {})
+    acl = entry.get("acl")
+    if isinstance(raw, dict) and isinstance(acl, dict) and not raw.get("eai:acl"):
+        raw = {**raw, "eai:acl": acl}
+    content = _render_value(raw)
+    links = entry.get("links")
+    links = links if isinstance(links, dict) else {}
+    ordered = sorted(links.items(), key=lambda item: item[0] != "alternate")
+    rendered_links = [
+        f"    <link href={quoteattr(str(href))} rel={quoteattr(str(rel))}/>\n"
+        for rel, href in ordered
+    ]
+    author = entry.get("author")
+    head = rendered_links[:1] if ordered and ordered[0][0] == "alternate" else []
+    tail = rendered_links[len(head):]
     return (
         "  <entry>\n"
         f"    <title>{escape(str(entry.get('name', '')))}</title>\n"
         f"    <id>{escape(str(entry.get('id', '')))}</id>\n"
         f"    <updated>{escape(str(entry.get('updated', '')))}</updated>\n"
-        f'    <content type="text/xml">{content}</content>\n'
+        + "".join(head)
+        + (f"    <author>\n      <name>{escape(str(author))}</name>\n    </author>\n"
+           if author else "")
+        + "".join(tail)
+        + f'    <content type="text/xml">{content}</content>\n'
         "  </entry>\n"
     )
 

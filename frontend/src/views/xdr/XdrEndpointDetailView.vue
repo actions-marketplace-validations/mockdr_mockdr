@@ -24,11 +24,14 @@ function statusBadgeClass(status: string): string {
   }
 }
 
+// Cortex spells `is_isolated` as one of four AGENT_* states; the two pending
+// ones last until the agent acknowledges.
 function isolationBadgeClass(isolation: string): string {
-  switch ((isolation ?? '').toLowerCase()) {
-    case 'isolated': return 'bg-red-500/15 text-red-400'
-    case 'unisolated':
-    case 'not_isolated': return 'bg-green-500/15 text-green-400'
+  switch (isolation ?? '') {
+    case 'AGENT_ISOLATED': return 'bg-red-500/15 text-red-400'
+    case 'AGENT_UNISOLATED': return 'bg-green-500/15 text-green-400'
+    case 'AGENT_PENDING_ISOLATION':
+    case 'AGENT_PENDING_ISOLATION_CANCELLATION': return 'bg-yellow-500/15 text-yellow-400'
     default: return 'bg-gray-500/15 text-gray-400'
   }
 }
@@ -45,7 +48,13 @@ async function performAction(action: 'isolate' | 'unisolate' | 'scan'): Promise<
       await xdrEndpointsApi.scan(id)
     }
     // Refresh endpoint data
-    const res = await xdrEndpointsApi.list([{ field: 'endpoint_id', operator: 'in', value: [id] }])
+    // `endpoint_id_list`, not `endpoint_id`: Cortex names this filter
+
+    // after the list it takes, and refuses the singular outright — which is
+
+    // what this page was answered with every time it opened.
+
+    const res = await xdrEndpointsApi.list([{ field: 'endpoint_id_list', operator: 'in', value: [id] }])
     const eps = res.reply?.endpoints ?? []
     if (eps.length > 0) endpoint.value = eps[0]
   } finally {
@@ -55,7 +64,7 @@ async function performAction(action: 'isolate' | 'unisolate' | 'scan'): Promise<
 
 onMounted(async () => {
   try {
-    const res = await xdrEndpointsApi.list([{ field: 'endpoint_id', operator: 'in', value: [id] }])
+    const res = await xdrEndpointsApi.list([{ field: 'endpoint_id_list', operator: 'in', value: [id] }])
     const eps = res.reply?.endpoints ?? []
     endpoint.value = eps.length > 0 ? eps[0] : null
   } finally {

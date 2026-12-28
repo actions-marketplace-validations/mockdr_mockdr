@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 from utils.splunk.spl_expr import Node, SPLExprError, parse_search
+from utils.splunk.spl_macros import expand_macros
 
 __all__ = [
     "KNOWN_COMMANDS",
@@ -37,10 +38,11 @@ __all__ = [
 # Commands the executor implements. Anything outside this set is reported
 # rather than silently ignored.
 KNOWN_COMMANDS = frozenset({
-    "bin", "bucket", "convert", "dedup", "eval", "eventstats", "fields",
-    "filldown", "fillnull", "head", "makeresults", "mvexpand", "rare",
-    "regex", "rename", "rex", "search", "sort", "spath", "stats",
-    "streamstats", "table", "tail", "timechart", "top", "where",
+    "append", "bin", "bucket", "chart", "convert", "dedup", "eval", "join",
+    "eventstats", "fields", "filldown", "fillnull", "head", "inputlookup",
+    "lookup", "makeresults", "mvexpand", "rare", "regex", "rename", "rex",
+    "search", "sort", "spath", "stats", "streamstats", "table", "tail",
+    "timechart", "top", "tstats", "where",
 })
 
 # Field names that carry meaning in the search clause rather than being an
@@ -263,6 +265,7 @@ def parse_spl(query: str) -> SPLQuery:
     if "`notable`" in expanded:
         expanded = expanded.replace("`notable`", "search index=notable")
         result.is_notable = True
+    expanded = expand_macros(expanded)
 
     segments = _split_pipeline(expanded)
     search_clause = segments[0].strip()
@@ -328,7 +331,9 @@ def _parse_search_clause(clause: str, result: SPLQuery) -> None:
                 negated = False
                 continue
             if key in _BUILTIN_SEARCH_FIELDS:
-                if hoistable and "*" not in value:
+                # `host=CASE(WEB01)` is a directive, not a value to select by:
+                # the expression below applies it.
+                if hoistable and "*" not in value and "(" not in value:
                     _assign_builtin(key, value, result)
             else:
                 result.field_filters[match.group(1)] = value

@@ -1,14 +1,17 @@
 """CrowdStrike Falcon Host query handlers (read-only)."""
 from __future__ import annotations
 
+from application.settling import has_answered, settle_each
 from repository.cs_host_repo import cs_host_repo
 from utils.cs_fql import apply_fql
-from utils.cs_pagination import paginate_cs
+from utils.cs_pagination import decode_page_token, encode_page_token, paginate_cs
 from utils.cs_response import (
     build_cs_entity_response,
     build_cs_id_response,
     build_cs_list_response,
+    current_trace_id,
 )
+from utils.cs_sort import parse_cs_sort, sort_key
 from utils.dt import seconds_since
 from utils.internal_fields import CS_HOST_INTERNAL_FIELDS
 from utils.nested import get_nested
@@ -36,22 +39,22 @@ _SETTLES_INTO = {
     "lift_containment_pending": "normal",
 }
 
-#: How long the sensor takes to acknowledge, so a client that polls twice
-#: sees the state move rather than finding it already done.
-_SETTLE_SECONDS = 1.0
-
 
 def _settled(host: object) -> object:
     """Move a host out of a pending containment state once the wait is over."""
     settled = _SETTLES_INTO.get(str(getattr(host, "status", "")))
     if settled is None:
         return host
-    waited = seconds_since(str(getattr(host, "modified_timestamp", "") or ""))
-    if waited is None or waited <= _SETTLE_SECONDS:
+    if not has_answered(seconds_since(str(getattr(host, "modified_timestamp", "") or ""))):
         return host
     host.status = settled  # type: ignore[attr-defined]
     cs_host_repo.save(host)  # type: ignore[arg-type]
     return host
+
+
+def settle_due() -> int:
+    """Settle every host whose sensor has acknowledged; how many settled."""
+    return settle_each(cs_host_repo.list_all(), "status", _SETTLES_INTO, _settled)
 
 
 def _public(host: object) -> dict:
@@ -60,20 +63,8 @@ def _public(host: object) -> dict:
 
 
 def _parse_sort(sort: str | None) -> tuple[str, bool]:
-    """Parse a CrowdStrike sort string into field name and direction.
-
-    Args:
-        sort: Sort string in ``field.asc`` or ``field.desc`` format, or None.
-
-    Returns:
-        Tuple of ``(field_name, descending)`` with sensible defaults.
-    """
-    if not sort:
-        return "last_seen", True
-    parts = sort.rsplit(".", 1)
-    field_name = parts[0]
-    desc = len(parts) > 1 and parts[1].lower() == "desc"
-    return field_name, desc
+    """Parse a CrowdStrike sort (``field|asc`` or ``field.asc``) — see ``utils.cs_sort``."""
+    return parse_cs_sort(sort, "last_seen", True)
 
 
 def query_host_ids(
@@ -90,7 +81,7 @@ def query_host_ids(
         filter_fql: FQL filter string, or None for all hosts.
         offset:     Zero-based pagination offset.
         limit:      Maximum number of IDs to return.
-        sort:       Sort string (``field.asc`` or ``field.desc``).
+        sort:       Sort string (``field|asc`` or ``field.asc``).
 
     Returns:
         CS ID response envelope.
@@ -99,7 +90,7 @@ def query_host_ids(
     if filter_fql:
         records = apply_fql(records, filter_fql)
     field_name, desc = _parse_sort(sort)
-    records.sort(key=lambda r: get_nested(r, field_name) or "", reverse=desc)
+    records.sort(key=lambda r: sort_key(get_nested(r, field_name)), reverse=desc)
     page, total = paginate_cs(records, offset, limit)
     ids = [get_nested(r, "device_id") for r in page]
     return build_cs_id_response(ids, total, offset, limit)
@@ -132,14 +123,19 @@ def query_host_ids_scroll(
 ) -> dict:
     """Query host IDs with scroll-based pagination.
 
-    Uses a string offset cursor (index encoded as string) matching
-    FalconPy's ``query_devices_by_filter_scroll()`` contract.
+    The ``offset`` is an opaque token handed back from the previous page's
+    ``meta.pagination.offset``, matching FalconPy's
+    ``query_devices_by_filter_scroll()`` contract. ``total`` is the size of
+    the whole result on every page: falconpy's own scrolling sample
+    (``samples/hosts/sensor_versions_by_hostname_scrolling.py``) re-reads it
+    from each response as its loop bound, and the mock reported 0 after the
+    first page — so that loop stopped after two pages, whatever the fleet.
 
     Args:
         filter_fql: FQL filter string, or None for all hosts.
-        offset:     Scroll cursor (stringified integer index), or None/empty.
+        offset:     Scroll token from the previous page, or None/empty.
         limit:      Maximum number of IDs to return per page.
-        sort:       Sort string (``field.asc`` or ``field.desc``).
+        sort:       Sort string (``field|asc`` or ``field.asc``).
 
     Returns:
         CS ID response with scroll-style pagination metadata.
@@ -148,24 +144,24 @@ def query_host_ids_scroll(
     if filter_fql:
         records = apply_fql(records, filter_fql)
     field_name, desc = _parse_sort(sort)
-    records.sort(key=lambda r: get_nested(r, field_name) or "", reverse=desc)
+    records.sort(key=lambda r: sort_key(get_nested(r, field_name)), reverse=desc)
     total = len(records)
 
-    start = int(offset) if offset else 0
+    start = decode_page_token(offset)
     page = records[start : start + limit]
     ids = [get_nested(r, "device_id") for r in page]
 
-    next_offset = "" if start + limit >= total else str(start + limit)
+    next_offset = "" if start + limit >= total else encode_page_token(start + limit)
 
     return {
         "meta": {
             "query_time": 0.01,
             "powered_by": "device-api",
-            "trace_id": build_cs_id_response([], 0)["meta"]["trace_id"],
+            "trace_id": current_trace_id(),
             "pagination": {
                 "offset": next_offset,
                 "limit": limit,
-                "total": total if start == 0 else 0,
+                "total": total,
             },
         },
         "resources": ids,
@@ -185,7 +181,7 @@ def list_hidden_hosts(filter_fql: str | None, offset: int, limit: int,
         filter_fql: FQL filter string, or None for all hidden hosts.
         offset:     Zero-based pagination offset.
         limit:      Maximum number of hosts to return.
-        sort:       Sort string (``field.asc`` or ``field.desc``).
+        sort:       Sort string (``field|asc`` or ``field.asc``).
 
     Returns:
         CS list response envelope with full host entities.
@@ -208,7 +204,7 @@ def query_hidden_host_ids(filter_fql: str | None, offset: int, limit: int,
         filter_fql: FQL filter string, or None for all hidden hosts.
         offset:     Zero-based pagination offset.
         limit:      Maximum number of ids to return.
-        sort:       Sort string (``field.asc`` or ``field.desc``).
+        sort:       Sort string (``field|asc`` or ``field.asc``).
 
     Returns:
         CS ID response envelope with the hidden hosts' device ids.
@@ -228,5 +224,5 @@ def _hidden_page(filter_fql: str | None, offset: int, limit: int,
     if filter_fql:
         records = apply_fql(records, filter_fql)
     field_name, desc = _parse_sort(sort)
-    records.sort(key=lambda r: get_nested(r, field_name) or "", reverse=desc)
+    records.sort(key=lambda r: sort_key(get_nested(r, field_name)), reverse=desc)
     return paginate_cs(records, offset, limit)

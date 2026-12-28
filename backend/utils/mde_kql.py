@@ -10,7 +10,10 @@ summarize … by … | order by … | take/limit N | distinct … | count``, wit
 comparison and string operators hunting queries actually use (``==``, ``!=``,
 ``>``, ``>=``, ``<``, ``<=``, ``contains``, ``!contains``, ``startswith``,
 ``endswith``, ``has``, ``in``, ``!in``, ``matches regex``), combined with
-``and`` / ``or`` / ``not`` and parentheses.
+``and`` / ``or`` / ``not`` and parentheses. Time is ``ago(<timespan>)``,
+``now()`` and ``datetime(<ISO 8601>)``, with timespans in ``d``, ``h``, ``m``,
+``s`` and ``ms``; a datetime compares with a timestamp column as a point in
+time, not as text.
 
 Anything outside that subset raises :class:`KqlError` so the caller can answer
 a 400, the way Defender does, rather than returning rows that were never asked
@@ -21,7 +24,12 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
+
+from utils.dt import parse_utc
+from utils.numbers import as_float
+from utils.safe_regex import UnsafeRegexError, check_regex
 
 __all__ = ["KqlError", "KqlQuery", "evaluate_kql", "parse_kql"]
 
@@ -281,17 +289,71 @@ class _PredicateParser:
                 else:
                     values.append(item.text)
             return lambda _row: values
+        if token.kind == "word" and token.text.lower() in _TIME_FUNCTIONS:
+            return self._parse_time_function(token.text.lower())
         column = token.text
         return lambda row: row.get(column)
 
+    def _parse_time_function(self, name: str) -> Callable[[Row], Any]:
+        """Parse ``ago(…)``, ``now()`` or ``datetime(…)`` into a fixed instant.
 
-def _numeric(value: Any) -> float | None:
-    if value is None or isinstance(value, bool):
+        The argument is the raw text up to the closing parenthesis: the
+        tokenizer splits ``7d`` into a number and a word, and an ISO date
+        into a number and two negative ones.
+        """
+        if not self._accept("("):
+            msg = f"Expected '(' after '{name}'"
+            raise KqlError(msg)
+        parts: list[str] = []
+        while not self._accept(")"):
+            parts.append(self._next().text)
+        argument = "".join(parts)
+
+        if name == "now" and not argument:
+            instant = datetime.now(UTC)
+        elif name == "ago":
+            instant = datetime.now(UTC) - _timespan(argument)
+        elif name == "datetime":
+            instant = _parse_datetime(argument)
+        else:
+            msg = f"'{name}()' takes no argument in this mock"
+            raise KqlError(msg)
+        return lambda _row: instant
+
+
+_TIME_FUNCTIONS = frozenset({"ago", "now", "datetime"})
+
+_TIMESPAN_RE = re.compile(r"^(\d+(?:\.\d+)?)(d|h|m|s|ms)$")
+_TIMESPAN_UNITS = {"d": "days", "h": "hours", "m": "minutes", "s": "seconds", "ms": "milliseconds"}
+
+
+def _timespan(text: str) -> timedelta:
+    match = _TIMESPAN_RE.match(text.lower())
+    if match is None:
+        msg = f"A timespan literal is expected, found '{text}'"
+        raise KqlError(msg)
+    return timedelta(**{_TIMESPAN_UNITS[match.group(2)]: float(match.group(1))})
+
+
+def _parse_datetime(text: str) -> datetime:
+    value = parse_utc(text)
+    if value is None:
+        msg = f"A datetime literal is expected, found '{text}'"
+        raise KqlError(msg)
+    return value
+
+
+def _as_datetime(value: Any) -> datetime | None:
+    """Read *value* as an instant, or None when it is not one."""
+    if isinstance(value, datetime):
+        return value
+    if not isinstance(value, str):
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        return _parse_datetime(value)
+    except KqlError:
         return None
+
 
 
 def _comparison(
@@ -312,7 +374,12 @@ def _comparison(
         # Ordering against a missing value is false, as in KQL.
         if a is None or b is None:
             return False
-        an, bn = _numeric(a), _numeric(b)
+        if isinstance(a, datetime) or isinstance(b, datetime):
+            # Text order is time order only while both sides share a format,
+            # and a seeded `...00.000Z` against an `ago()` does not.
+            at, bt = _as_datetime(a), _as_datetime(b)
+            return at is not None and bt is not None and _order(operator, at, bt)
+        an, bn = as_float(a), as_float(b)
         if an is None or bn is None:
             an_s, bn_s = str(a), str(b)
             return _order(operator, an_s, bn_s)
@@ -334,7 +401,10 @@ def _order(operator: str, a: Any, b: Any) -> bool:
 def _equal(a: Any, b: Any) -> bool:
     if a is None or b is None:
         return a is b
-    an, bn = _numeric(a), _numeric(b)
+    if isinstance(a, datetime) or isinstance(b, datetime):
+        at, bt = _as_datetime(a), _as_datetime(b)
+        return at is not None and at == bt
+    an, bn = as_float(a), as_float(b)
     if an is not None and bn is not None:
         return an == bn
     return str(a) == str(b)
@@ -365,7 +435,14 @@ def _string_op(
         elif base == "has":
             result = str(target).lower() in re.split(r"[^0-9a-z_]+", text)
         elif base == "matches":
-            result = bool(re.search(str(target), str(value or "")))
+            pattern = str(target)
+            # Refuse a nested unbounded quantifier before it runs: the real
+            # KQL engine does not backtrack, Python's does.
+            try:
+                check_regex(pattern)
+            except UnsafeRegexError as exc:
+                raise KqlError(f"regex '{pattern}' can backtrack catastrophically") from exc
+            result = bool(re.search(pattern, str(value or "")))
         else:  # pragma: no cover - guarded by _STRING_OPS
             msg = f"The operator '{operator}' is not supported"
             raise KqlError(msg)
@@ -416,7 +493,11 @@ def _op_extend(rows: list[Row], argument: str) -> list[Row]:
         updated = dict(row)
         for assignment in assignments:
             name, _, expression = assignment.partition("=")
-            updated[name.strip()] = _evaluate_operand(expression.strip(), updated)
+            value = _evaluate_operand(expression.strip(), updated)
+            if isinstance(value, datetime):
+                # Rows hold timestamps as text, the way the tables serve them.
+                value = value.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+            updated[name.strip()] = value
         out.append(updated)
     return out
 
@@ -520,12 +601,31 @@ _AGG_RE = re.compile(
 )
 
 
+#: The prefix KQL names an unaliased aggregation's column with, where it is
+#: not the function's own name: ``make_set(x)`` is ``set_x``, not
+#: ``make_set_x`` (the summarize operator reference's examples).
+_DEFAULT_PREFIX = {"make_set": "set", "make_list": "list", "take_any": "any", "any": "any"}
+
+
+def _default_name(function: str, column: str) -> str:
+    """The column KQL gives an aggregation nobody named.
+
+    ``sum(x)`` is ``sum_x`` and ``count()`` is ``count_`` — with the trailing
+    underscore, as ``countif(x > 0)`` is ``countif_`` in the summarize
+    operator reference (https://learn.microsoft.com/en-us/kusto/query/
+    summarize-operator). The evaluator named it ``count``, so a hunting query
+    copied from Defender that reads ``count_`` found no such column.
+    """
+    prefix = _DEFAULT_PREFIX.get(function, function)
+    return f"{prefix}_{column}" if column else f"{prefix}_"
+
+
 def _parse_aggregations(text: str) -> list[tuple[str, str, str]]:
     aggregations: list[tuple[str, str, str]] = []
     for match in _AGG_RE.finditer(text):
         function = match.group("func").lower()
         column = (match.group("column") or "").strip()
-        default = f"{function}_{column}" if column else function
+        default = _default_name(function, column)
         aggregations.append((match.group("alias") or default, function, column))
     return aggregations or [("count_", "count", "")]
 
@@ -542,9 +642,12 @@ def _aggregate(function: str, column: str, rows: list[Row]) -> Any:
     if function in ("any", "take_any", "arg_max", "arg_min"):
         return rows[0].get(column) if rows else None
 
-    numbers = [n for n in (_numeric(r.get(column)) for r in rows) if n is not None]
+    numbers = [n for n in (as_float(r.get(column)) for r in rows) if n is not None]
     if not numbers:
-        return 0
+        # Only the counting and summing aggregates default to 0; every other
+        # one is null over nothing (the reference's "Default values of
+        # aggregations" table). A max over a group with no numbers was 0.
+        return 0 if function == "sum" else None
     if function == "sum":
         return _shrink(sum(numbers))
     if function == "avg":
@@ -590,7 +693,7 @@ def _sorter(column: str) -> Callable[[Row], tuple[int, float, str]]:
         value = row.get(column)
         if value is None:
             return (2, 0.0, "")
-        number = _numeric(value)
+        number = as_float(value)
         if number is not None:
             return (0, number, "")
         return (1, 0.0, str(value))

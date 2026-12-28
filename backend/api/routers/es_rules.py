@@ -25,15 +25,6 @@ _RULE_TYPE_LIST = (
     "| 'new_terms' | 'esql'"
 )
 
-#: The fields rules/_find sorts by, in the order zod lists them (measured).
-_SORTABLE = (
-    "created_at", "createdAt", "enabled", "execution_summary.last_execution.date",
-    "execution_summary.last_execution.metrics.execution_gap_duration_s",
-    "execution_summary.last_execution.metrics.total_indexing_duration_ms",
-    "execution_summary.last_execution.metrics.total_search_duration_ms",
-    "execution_summary.last_execution.status", "name", "risk_score", "riskScore",
-    "severity", "updated_at", "updatedAt",
-)
 _BULK_ACTIONS = ("delete", "disable", "enable", "export", "duplicate", "edit", "run")
 
 router = APIRouter(tags=["Elastic Detection Rules"])
@@ -83,22 +74,20 @@ def create_rule(
             400, "[request body]: type: Invalid discriminator value. Expected " + _RULE_TYPE_LIST,
         ))
     missing = [f for f in _REQUIRED_RULE_FIELDS if not body.get(f)]
+    missing += [f for f in _REQUIRED_BY_TYPE.get(str(body.get("type")), ())
+                if not body.get(f)]
     if missing:
-        raise HTTPException(
-            status_code=400,
-            detail=build_security_solution_error(
-                400, f"Invalid value \"undefined\" supplied to \"{missing[0]}\"",
-            ),
-        )
-    if body.get("type") in ("query", "saved_query", "eql", "esql") and not body.get(
-        "query",
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail=build_security_solution_error(
-                400, 'Invalid value "undefined" supplied to "query"',
-            ),
-        )
+        # zod names every missing member, comma-joined, in the order the
+        # schema declares them. Measured on 8.15: omitting two answers
+        # `[request body]: description: Required, severity: Required`, and
+        # a threshold rule with no query answers
+        # `[request body]: query: Required, threshold: Required`. The mock
+        # answered io-ts's `Invalid value "undefined" supplied to "x"` and
+        # named only the first.
+        raise HTTPException(status_code=400, detail=build_kbn_error_response(
+            400, "[request body]: "
+            + ", ".join(f"{name}: Required" for name in missing),
+        ))
     if body.get("rule_id") and rule_queries.get_rule_by_rule_id(body["rule_id"]):
         raise HTTPException(
             status_code=409,
@@ -109,8 +98,24 @@ def create_rule(
     return rule_commands.create_rule(body, _caller(caller))
 
 
-#: Fields RuleCreateProps declares as required.
+#: Fields RuleCreateProps declares as required, whatever the rule's type.
 _REQUIRED_RULE_FIELDS = ("name", "description", "type", "severity", "risk_score")
+
+#: What each type additionally requires, in the order zod reports it.
+#:
+#: A plain `query` rule needs none: 8.15 accepts one with no query at all
+#: and stores `query: ""` with `language: "kuery"`. The mock refused it,
+#: which is what the console's own Create Rule button was answered with
+#: every time it was pressed. `saved_query` wants the saved search rather
+#: than a query of its own, and `threshold` wants both. Each measured by
+#: sending the type with nothing else.
+_REQUIRED_BY_TYPE: dict[str, tuple[str, ...]] = {
+    "eql": ("query",),
+    "esql": ("query",),
+    "threshold": ("query", "threshold"),
+    "saved_query": ("saved_id",),
+    "new_terms": ("query", "new_terms_fields", "history_window_start"),
+}
 
 
 @router.put("/api/detection_engine/rules", dependencies=[Depends(require_kbn_xsrf)])
@@ -195,18 +200,6 @@ def delete_rule(
 # ── Find ─────────────────────────────────────────────────────────────────────
 
 
-_ALLOWED_SORT_FIELDS = {
-    "created_at",
-    "updated_at",
-    "name",
-    "enabled",
-    "severity",
-    "risk_score",
-    "rule_id",
-    "execution_summary.last_execution.date",
-}
-
-
 @router.get("/api/detection_engine/rules/_find")
 def find_rules(
     request: Request,
@@ -239,15 +232,28 @@ def find_rules(
     # After the schema, not before it: a `page` that is not a number is zod's
     # complaint, and reading it as one here answered a 500 instead.
     _refuse_past_the_result_window(int(float(page or 1)), int(float(per_page or 20)))
-    return rule_queries.find_rules(
-        # An empty value is the number zero: `?per_page=` answers 200 with
-        # `perPage: 0`, an empty page beside the real total.
-        page=int(float(page or 0)),
-        per_page=int(float(per_page or 0)),
-        sort_field=sort_field,
-        sort_order=sort_order or "asc",
-        filter_str=filter,
-    )
+    try:
+        return rule_queries.find_rules(
+            # An empty value is the number zero: `?per_page=` answers 200
+            # with `perPage: 0`, an empty page beside the real total.
+            page=int(float(page or 0)),
+            per_page=int(float(per_page or 0)),
+            sort_field=sort_field,
+            sort_order=sort_order or "asc",
+            filter_str=filter,
+        )
+    except rule_queries.UnwrappedFilterError as exc:
+        # Measured on 8.15: a filter with no saved-object type in front of
+        # the key is a 400, not an empty page.
+        raise HTTPException(status_code=400, detail=build_security_solution_error(
+            400, "The key is empty and needs to be wrapped by a saved object "
+                 "type like alert: Bad Request",
+        )) from exc
+    except rule_queries.UnknownFilterKeyError as exc:
+        raise HTTPException(status_code=400, detail=build_security_solution_error(
+            400, f"This key '{exc}' does NOT exist in alert saved object "
+                 f"index patterns: Bad Request",
+        )) from exc
 
 
 #: What Kibana relays when the search behind this route asks for more than

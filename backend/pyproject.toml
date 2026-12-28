@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools"]
-build-backend = "setuptools.backends.legacy:build"
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "mockdr"
-version = "2.3.0"
+version = "2.8.0"
 description = "Full-fidelity multi-EDR mock server (SentinelOne, CrowdStrike, MDE, Elastic Security, Cortex XDR, Splunk) for SOAR/SIEM integration testing"
 requires-python = ">=3.11"
 license = "LicenseRef-BSL-1.1"
@@ -16,7 +16,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Framework :: FastAPI",
     "Intended Audience :: Developers",
-    "License :: Other/Proprietary License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -24,15 +23,24 @@ classifiers = [
     "Topic :: Software Development :: Testing",
     "Topic :: Software Development :: Testing :: Mocking",
 ]
-readme = "../README.md"
+# The README sits beside backend/, where a build may not read it (setuptools
+# refuses a file outside the project directory), so the long description
+# points at it.
+readme = {text = "Full-fidelity multi-EDR/SIEM mock server. See https://github.com/mockdr/mockdr#readme.", content-type = "text/markdown"}
 dependencies = [
-    "fastapi>=0.100",
+    # Pinned to what requirements.txt pins and the conformance harness measured:
+    # FastAPI accepts a Starlette range, and Starlette 1.8 sends `Vary: Origin`
+    # on every answer, which neither splunkd nor Elasticsearch does.
+    "fastapi==0.141.1",
+    "starlette==1.6.0",
     "uvicorn[standard]>=0.20",
     "pydantic>=2.0",
     "faker>=18.0",
     "python-multipart>=0.0.5",
     "aiofiles>=23.0",
     "httpx>=0.24",
+    # Signs the Microsoft mounts' JWT access tokens (utils/entra_access_token.py).
+    "cryptography==50.0.2",
 ]
 
 [project.optional-dependencies]
@@ -48,6 +56,28 @@ Issues = "https://github.com/mockdr/mockdr/issues"
 
 [project.scripts]
 mockdr = "main:_cli"
+
+# ── Packaging ──────────────────────────────────────────────────────────────────
+# The backend is a flat layout of several top-level packages plus `main` and
+# `config`, and `mockdr.testing` starts the whole app ("main:app"), so an
+# install carries all of it, with the JSON fixtures the routes answer from.
+# The three vendor references the app reads at run time live in
+# ../data/vendor-specs; setup.py copies them in (see utils/vendor_specs.py).
+
+[tool.setuptools]
+py-modules = ["main", "config"]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = [
+    "api*", "application*", "domain*", "infrastructure*", "mockdr*",
+    "repository*", "utils*",
+]
+
+[tool.setuptools.package-data]
+"infrastructure" = ["fixtures/*.json", "fixtures/*/*.json"]
+"utils" = ["_vendor_specs/*.json"]
 
 # ── Pytest ─────────────────────────────────────────────────────────────────────
 
@@ -77,6 +107,10 @@ markers = [
 # ── Coverage ───────────────────────────────────────────────────────────────────
 
 [tool.coverage.run]
+# sys.monitoring rather than settrace, as CI already asks through
+# COVERAGE_CORE: the same numbers, and the full suite at -n 8 in 172 s
+# instead of 272 s here. Pythons before 3.12 fall back to the default core.
+core = "sysmon"
 source = ["."]
 omit = ["tests/*", "infrastructure/seed*", ".venv/*", "main.py"]
 
@@ -157,6 +191,7 @@ convention = "google"
 "utils/pagination.py" = ["ANN401"]
 "utils/cs_fql.py" = ["ANN401"]
 "utils/xdr_filters.py" = ["ANN401"]
+"utils/xdr_filter_data.py" = ["ANN401"]
 "utils/es_query.py" = ["ANN401"]
 # A stored field value may be any JSON type; date parsing has to see it raw.
 "utils/es_datemath.py" = ["ANN401"]
@@ -177,6 +212,8 @@ convention = "google"
 # SPL values are genuinely dynamic — a field may hold a string, number or list.
 "utils/splunk/spl_expr.py" = ["ANN401"]
 "utils/splunk/spl_exec.py" = ["ANN401"]
+"utils/splunk/spl_data_cmds.py" = ["ANN401"]
+"utils/splunk/spl_datamodels.py" = ["ANN401"]
 "utils/splunk/kvstore_query.py" = ["ANN401"]
 "mockdr/testing.py" = ["ANN401"]
 # ASGI middleware — boilerplate patterns and non-crypto random for jitter/fault injection
@@ -194,6 +231,12 @@ convention = "google"
 "tests/**" = ["D", "ANN", "E501", "N802", "S101", "S108"]
 # S314: the Splunk XML the mock itself just produced is not untrusted input.
 "tests/integration/api/splunk/test_splunk_output_mode.py" = [
+    "D", "ANN", "E501", "N802", "S101", "S108", "S314",
+]
+"tests/integration/api/splunk/test_splunklib_atom.py" = [
+    "D", "ANN", "E501", "N802", "S101", "S108", "S314",
+]
+"tests/integration/api/splunk/test_splunklib_input_kinds.py" = [
     "D", "ANN", "E501", "N802", "S101", "S108", "S314",
 ]
 # Dev CLI binds 0.0.0.0 intentionally

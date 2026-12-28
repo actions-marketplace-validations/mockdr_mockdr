@@ -49,6 +49,7 @@ _NAMESPACES: dict[str, tuple[str, str]] = {
     "data/lookup-table-files": ("nobody", "search"),
     "data/props/extractions": ("nobody", "system"),
     "data/transforms/lookups": ("nobody", "system"),
+    "datamodel/model": ("nobody", "Splunk_SA_CIM"),
     "saved/eventtypes": ("nobody", "search"),
     "saved/searches": ("nobody", "search"),
     "saved/sourcetypes": ("nobody", "system"),
@@ -60,7 +61,8 @@ _NAMESPACES: dict[str, tuple[str, str]] = {
 #: object — an index, a monitored file — carries none of the four.
 _SHAREABLE: frozenset[str] = frozenset({
     "admin/macros", "apps/local", "data/inputs/http", "data/lookup-table-files",
-    "data/props/extractions", "data/transforms/lookups", "saved/eventtypes",
+    "data/props/extractions", "data/transforms/lookups", "datamodel/model",
+    "saved/eventtypes",
     "saved/searches", "saved/sourcetypes",
 })
 
@@ -190,6 +192,7 @@ def build_splunk_entry(
     acl_extra: dict | None = None,
     acl: dict | None = None,
     published: str | None = None,
+    author: str = "nobody",
 ) -> dict:
     """Build a single Splunk ``entry`` object.
 
@@ -223,6 +226,9 @@ def build_splunk_entry(
         acl_extra:  Members merged over the default ACL.
         acl:        A complete ACL, for collections whose members differ (jobs).
         published:  Creation timestamp; only jobs carry one.
+        author:     Who made the entity: splunkd names the user who created
+                    an object over REST, and ``nobody`` for one a .conf file
+                    defines.
 
     Returns:
         A dict matching the Splunk entry structure.
@@ -251,7 +257,7 @@ def build_splunk_entry(
         },
         # `_parse_atom_metadata` hoists these into Entity.access / Entity.fields;
         # Splunk's own reference says they apply to all endpoints.
-        "author": "nobody",
+        "author": author,
         "acl": entry_acl,
         "content": content,
     }

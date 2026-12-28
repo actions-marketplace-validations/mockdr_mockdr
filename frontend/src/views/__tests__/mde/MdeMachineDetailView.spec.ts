@@ -6,11 +6,11 @@ vi.mock('../../../api/defender', () => ({
   ensureMdeAuth: vi.fn().mockResolvedValue(undefined),
   mdeMachinesApi: {
     get: vi.fn().mockResolvedValue({
-      machineId: 'test-machine-id',
+      id: 'test-machine-id',
       computerDnsName: 'WKSTN-001',
       healthStatus: 'Active',
       osPlatform: 'Windows10',
-      osVersion: '10.0.19041',
+      version: '10.0.19041',
       riskScore: 'Medium',
       exposureLevel: 'Medium',
       lastIpAddress: '10.0.0.1',
@@ -19,7 +19,6 @@ vi.mock('../../../api/defender', () => ({
       lastSeen: '2025-01-15T12:00:00Z',
       rbacGroupId: 0,
       rbacGroupName: 'Default',
-      agentVersion: '10.3720',
       aadDeviceId: 'aad-device-123',
       isAadJoined: true,
       machineTags: ['prod', 'finance'],
@@ -28,8 +27,8 @@ vi.mock('../../../api/defender', () => ({
     unisolate: vi.fn().mockResolvedValue(undefined),
     scanAction: vi.fn().mockResolvedValue(undefined),
   },
-  mdeAlertsApi: {
-    list: vi.fn().mockResolvedValue({
+  mdeAlertsApi: (() => {
+    const forMachine = vi.fn().mockResolvedValue({
       '@odata.context': 'https://api.securitycenter.microsoft.com/api/$metadata#Alerts',
       value: [
         {
@@ -38,7 +37,7 @@ vi.mock('../../../api/defender', () => ({
           severity: 'High',
           status: 'New',
           category: 'Malware',
-          machineId: 'test-machine-id',
+          id: 'test-machine-id',
           computerDnsName: 'WKSTN-001',
           description: '',
           detectionSource: '',
@@ -56,7 +55,7 @@ vi.mock('../../../api/defender', () => ({
           severity: 'Medium',
           status: 'InProgress',
           category: 'SuspiciousActivity',
-          machineId: 'test-machine-id',
+          id: 'test-machine-id',
           computerDnsName: 'WKSTN-001',
           description: '',
           detectionSource: '',
@@ -74,7 +73,7 @@ vi.mock('../../../api/defender', () => ({
           severity: 'Low',
           status: 'Resolved',
           category: 'UnwantedSoftware',
-          machineId: 'test-machine-id',
+          id: 'test-machine-id',
           computerDnsName: 'WKSTN-001',
           description: '',
           detectionSource: '',
@@ -87,8 +86,9 @@ vi.mock('../../../api/defender', () => ({
           determination: '',
         },
       ],
-    }),
-  },
+    })
+    return { list: forMachine, forMachine }
+  })(),
 }))
 
 import MdeMachineDetailView from '@/views/mde/MdeMachineDetailView.vue'
@@ -134,9 +134,7 @@ describe('MdeMachineDetailView', () => {
     await flushPromises()
     expect(ensureMdeAuth).toHaveBeenCalled()
     expect(mdeMachinesApi.get).toHaveBeenCalledWith('test-machine-id')
-    expect(mdeAlertsApi.list).toHaveBeenCalledWith(
-      expect.objectContaining({ $filter: expect.stringContaining('test-machine-id') })
-    )
+    expect(mdeAlertsApi.forMachine).toHaveBeenCalledWith('test-machine-id')
   })
 
   it('displays machine health status', async () => {
@@ -266,6 +264,19 @@ describe('MdeMachineDetailView', () => {
     expect(mdeMachinesApi.scanAction).toHaveBeenCalledWith('test-machine-id', 'Full')
   })
 
+  // A refused action is shown, in Defender's words, not swallowed.
+  it('performAction shows the vendor message when Defender refuses', async () => {
+    vi.mocked(mdeMachinesApi.scanAction).mockRejectedValueOnce({
+      response: { data: { error: { code: 'ActiveRequestAlreadyExists', message: 'Action is already in progress' } } },
+    })
+    const wrapper = mount(MdeMachineDetailView, { global: { plugins: [router], stubs: STUBS } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { performAction: (action: 'isolate' | 'unisolate' | 'quickScan' | 'fullScan') => Promise<void> }
+    await vm.performAction('fullScan')
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').text()).toBe('Action is already in progress')
+  })
+
   // performAction does nothing when machine is null
   it('performAction does nothing when machine is null', async () => {
     vi.mocked(mdeMachinesApi.get).mockResolvedValueOnce(null as unknown as ReturnType<typeof mdeMachinesApi.get> extends Promise<infer T> ? T : never)
@@ -303,11 +314,11 @@ describe('MdeMachineDetailView', () => {
   it('shows empty state when no alerts for machine', async () => {
     vi.mocked(mdeAlertsApi.list).mockResolvedValueOnce({ '@odata.context': '', value: [] })
     vi.mocked(mdeMachinesApi.get).mockResolvedValueOnce({
-      machineId: 'test-machine-id',
+      id: 'test-machine-id',
       computerDnsName: 'WKSTN-001',
       healthStatus: 'Active',
       osPlatform: 'Windows10',
-      osVersion: '10.0.19041',
+      version: '10.0.19041',
       riskScore: 'Medium',
       exposureLevel: 'Medium',
       lastIpAddress: '10.0.0.1',
@@ -316,7 +327,6 @@ describe('MdeMachineDetailView', () => {
       lastSeen: '2025-01-15T12:00:00Z',
       rbacGroupId: 0,
       rbacGroupName: 'Default',
-      agentVersion: '10.3720',
       aadDeviceId: 'aad-device-123',
       isAadJoined: true,
       machineTags: [],

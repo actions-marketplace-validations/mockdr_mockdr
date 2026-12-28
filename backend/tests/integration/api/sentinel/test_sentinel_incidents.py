@@ -88,7 +88,7 @@ class TestCRUDIncidents:
             }},
             headers=_auth(client),
         )
-        assert resp.status_code == 200
+        assert resp.status_code == 201  # Create Or Update: 201 Created
         assert resp.json()["properties"]["title"] == "Test Incident"
 
     def test_get_incident(self, client: TestClient) -> None:
@@ -96,7 +96,7 @@ class TestCRUDIncidents:
         # Create
         client.put(
             f"{SENTINEL_PREFIX}{_WS}/incidents/test-get-001",
-            json={"properties": {"title": "Get Test", "severity": "Medium"}},
+            json={"properties": {"title": "Get Test", "severity": "Medium", "status": "New"}},
             headers=headers,
         )
         # Get
@@ -111,12 +111,16 @@ class TestCRUDIncidents:
         headers = _auth(client)
         client.put(
             f"{SENTINEL_PREFIX}{_WS}/incidents/test-update-001",
-            json={"properties": {"title": "Original", "severity": "Low"}},
+            json={"properties": {"title": "Original", "severity": "Low", "status": "New"}},
             headers=headers,
         )
         resp = client.put(
             f"{SENTINEL_PREFIX}{_WS}/incidents/test-update-001",
-            json={"properties": {"status": "Closed", "classification": "TruePositive"}},
+            # A PUT replaces: the required members come with every write.
+            json={"properties": {
+                "title": "Original", "severity": "Low",
+                "status": "Closed", "classification": "TruePositive",
+            }},
             headers=headers,
         )
         assert resp.status_code == 200
@@ -128,7 +132,7 @@ class TestCRUDIncidents:
         headers = _auth(client)
         client.put(
             f"{SENTINEL_PREFIX}{_WS}/incidents/test-del-001",
-            json={"properties": {"title": "Delete Me", "severity": "Low"}},
+            json={"properties": {"title": "Delete Me", "severity": "Low", "status": "New"}},
             headers=headers,
         )
         resp = client.delete(
@@ -174,6 +178,34 @@ class TestIncidentSubResources:
         assert "entities" in body
         assert "metaData" in body
 
+    def test_entities_answer_in_the_documented_shape(self, client: TestClient) -> None:
+        """`metaData` is an array of `{entityKind, count}`; an entity's id is its ARM id.
+
+        Incidents - List Entities (learn.microsoft.com, 2024-03-01) answers
+        `metaData: [{"entityKind": "Account", "count": 1}]` and ids like
+        `/subscriptions/…/providers/Microsoft.SecurityInsights/Entities/<guid>`.
+        The mock answered `metaData: {"count": N}` and `entities/<guid>`.
+        """
+        headers = _auth(client)
+        incidents = client.get(f"{SENTINEL_PREFIX}{_WS}/incidents", headers=headers).json()
+        body = {}
+        for incident in incidents["value"]:
+            body = client.post(
+                f"{SENTINEL_PREFIX}{_WS}/incidents/{incident['name']}/entities",
+                headers=headers,
+            ).json()
+            if body["entities"]:
+                break
+        assert body["entities"], "no seeded incident has entities"
+        assert isinstance(body["metaData"], list)
+        kinds = [e["kind"] for e in body["entities"]]
+        assert {m["entityKind"]: m["count"] for m in body["metaData"]} == {
+            k: kinds.count(k) for k in set(kinds)
+        }
+        for entity in body["entities"]:
+            assert entity["id"] == f"{_WS}/Entities/{entity['name']}"
+            assert entity["type"] == "Microsoft.SecurityInsights/Entities"
+
     def test_add_and_list_comments(self, client: TestClient) -> None:
         headers = _auth(client)
         inc_id = self._get_first_incident_id(client, headers)
@@ -184,7 +216,7 @@ class TestIncidentSubResources:
             json={"properties": {"message": "Test comment from integration test"}},
             headers=headers,
         )
-        assert resp.status_code == 200
+        assert resp.status_code == 201  # created
 
         # List comments
         resp = client.get(
@@ -229,7 +261,7 @@ class TestWhoCommentedAndWhen:
             headers=_auth(client), params={"api-version": "2024-03-01"},
             json={"properties": {"message": "first look"}},
         )
-        assert created.status_code == 200
+        assert created.status_code == 201  # created
         author = created.json()["properties"]["author"]
         # An app-only token has no signed-in user: the application names
         # itself, and the two user fields stay empty.
@@ -366,3 +398,164 @@ class TestAConditionalWriteIsConditional:
             params={"api-version": "2024-03-01"},
             json={"properties": {"message": "two"}},
         ).status_code == 200
+
+
+class TestOneHostIsOneEntity:
+    """The entity store holds a thing once, however many alerts mention it.
+
+    Every bridged alert and every machine action made a *new* entity record,
+    so the seeded estate held 70 entities that were 41 distinct things -- one
+    host four times -- and isolating a machine added another `Host` on every
+    call. Two incidents naming the same machine named two different records,
+    which is precisely the join the entity store exists for.
+    """
+
+    def _hosts(self, client: TestClient, headers: dict) -> list[dict]:
+        incidents = client.get(
+            f"{SENTINEL_PREFIX}{_WS}/incidents", headers=headers,
+        ).json()["value"]
+        seen: dict[str, dict] = {}
+        for incident in incidents:
+            body = client.post(
+                f"{SENTINEL_PREFIX}{_WS}/incidents/{incident['name']}/entities",
+                headers=headers,
+            ).json()
+            for entity in body.get("entities", []):
+                if entity.get("kind") == "Host":
+                    seen[entity["name"]] = entity
+        return list(seen.values())
+
+    def test_no_host_is_named_by_two_records(self, client: TestClient) -> None:
+        headers = _auth(client)
+        hosts = self._hosts(client, headers)
+
+        by_name: dict[str, set[str]] = {}
+        for host in hosts:
+            hostname = str(host.get("properties", {}).get("hostName", ""))
+            by_name.setdefault(hostname, set()).add(host["name"])
+
+        doubled = {name: ids for name, ids in by_name.items() if len(ids) > 1}
+        assert not doubled, f"one host, more than one entity record: {doubled}"
+
+    def test_isolating_a_machine_twice_adds_no_entity(
+        self, client: TestClient
+    ) -> None:
+        mde = client.post("/mde/oauth2/v2.0/token", data={
+            "grant_type": "client_credentials", "client_id": "mde-mock-admin-client",
+            "client_secret": "mde-mock-admin-secret",
+            "scope": "https://api.securitycenter.microsoft.com/.default"})
+        mde_headers = {"Authorization": f"Bearer {mde.json()['access_token']}"}
+        machine = client.get("/mde/api/machines", headers=mde_headers,
+                             params={"$top": 1}).json()["value"][0]
+
+        from repository.sentinel.entity_repo import sentinel_entity_repo
+        before = len(sentinel_entity_repo.list_all())
+        for _ in range(3):
+            resp = client.post(f"/mde/api/machines/{machine['id']}/isolate",
+                               headers=mde_headers,
+                               json={"Comment": "entity", "IsolationType": "Full"})
+            assert resp.status_code in (200, 201), resp.text
+
+        assert len(sentinel_entity_repo.list_all()) == before
+
+
+class TestPutReplacesTheIncident:
+    """Incidents - Create Or Update is a PUT: it replaces, and three members are required.
+
+    learn.microsoft.com/rest/api/securityinsights/incidents/create-or-update
+    (2024-03-01) marks `properties.title`, `properties.severity` and
+    `properties.status` Required. The mock accepted a body with none of them
+    and merged what was sent over what was there, so a full body that left
+    out `owner` — which is how a client unassigns — kept the assignee.
+    """
+
+    PATH = f"{SENTINEL_PREFIX}{_WS}/incidents/put-replaces-001"
+    FULL = {"properties": {
+        "title": "Before", "severity": "High", "status": "Active",
+        "description": "has a description",
+        "classificationComment": "noted",
+        "owner": {"assignedTo": "Jane Analyst", "email": "jane@acmecorp.internal"},
+        "labels": [{"labelName": "triage", "labelType": "User"}],
+    }}
+
+    @pytest.mark.parametrize("missing", ["title", "severity", "status"])
+    def test_a_required_member_left_out_is_a_400(
+        self, client: TestClient, missing: str,
+    ) -> None:
+        props = {k: v for k, v in self.FULL["properties"].items() if k != missing}
+        resp = client.put(self.PATH, json={"properties": props}, headers=_auth(client))
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["error"]["code"] == "BadRequest"
+        assert f"properties.{missing}" in resp.json()["error"]["message"]
+        assert client.get(self.PATH, headers=_auth(client)).status_code == 404
+
+    def test_a_body_without_properties_is_a_400(self, client: TestClient) -> None:
+        assert client.put(self.PATH, json={}, headers=_auth(client)).status_code == 400
+
+    def test_what_the_body_leaves_out_goes_back_to_its_default(
+        self, client: TestClient,
+    ) -> None:
+        headers = _auth(client)
+        created = client.put(self.PATH, json=self.FULL, headers=headers).json()
+        replaced = client.put(self.PATH, json={"properties": {
+            "title": "After", "severity": "Low", "status": "Closed",
+        }}, headers=headers)
+        assert replaced.status_code == 200
+        props = replaced.json()["properties"]
+        assert props["title"] == "After"
+        assert props["owner"]["assignedTo"] is None
+        assert props["owner"]["email"] is None
+        assert props["labels"] == []
+        assert props["description"] == ""
+        assert props["classificationComment"] is None
+        # What the service owns survives.
+        assert props["incidentNumber"] == created["properties"]["incidentNumber"]
+        assert props["createdTimeUtc"] == created["properties"]["createdTimeUtc"]
+
+
+class TestACommentBelongsToItsIncident:
+    """A comment is a child resource: `incidents/{incidentId}/comments/{commentId}`.
+
+    The store keyed comments by name alone, so a PUT of comment `x` under
+    incident B rewrote — and moved nothing of — incident A's comment `x`,
+    and a comment could be PUT under an incident that does not exist.
+    """
+
+    def _two_incidents(self, client: TestClient, headers: dict) -> tuple[str, str]:
+        listing = client.get(f"{SENTINEL_PREFIX}{_WS}/incidents", headers=headers).json()
+        return listing["value"][0]["name"], listing["value"][1]["name"]
+
+    def test_the_same_name_under_two_incidents_is_two_comments(
+        self, client: TestClient,
+    ) -> None:
+        headers = _auth(client)
+        a, b = self._two_incidents(client, headers)
+        for incident, message in ((a, "on A"), (b, "on B")):
+            resp = client.put(
+                f"{SENTINEL_PREFIX}{_WS}/incidents/{incident}/comments/shared-name",
+                json={"properties": {"message": message}}, headers=headers,
+            )
+            assert resp.status_code in (200, 201), resp.text
+        for incident, message in ((a, "on A"), (b, "on B")):
+            got = client.get(
+                f"{SENTINEL_PREFIX}{_WS}/incidents/{incident}/comments/shared-name",
+                headers=headers,
+            )
+            assert got.status_code == 200
+            assert got.json()["properties"]["message"] == message
+
+        client.delete(
+            f"{SENTINEL_PREFIX}{_WS}/incidents/{b}/comments/shared-name", headers=headers,
+        )
+        still = client.get(
+            f"{SENTINEL_PREFIX}{_WS}/incidents/{a}/comments/shared-name", headers=headers,
+        )
+        assert still.status_code == 200, "deleting B's comment removed A's"
+
+    def test_a_comment_under_a_missing_incident_is_a_404(self, client: TestClient) -> None:
+        resp = client.put(
+            f"{SENTINEL_PREFIX}{_WS}/incidents/no-such-incident/comments/orphan",
+            json={"properties": {"message": "nobody home"}}, headers=_auth(client),
+        )
+        assert resp.status_code == 404
+        assert resp.json()["error"]["code"] == "ResourceNotFound"

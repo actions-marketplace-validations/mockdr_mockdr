@@ -76,12 +76,16 @@ class TestXsoarSentinelFlow:
             json={"properties": {"message": "Automated triage by XSOAR"}},
             headers=headers,
         )
-        assert comment_resp.status_code == 200
+        assert comment_resp.status_code == 201  # created
 
-        # Step 7: Update incident (close with classification)
+        # Step 7: Update incident (close with classification). PUT replaces,
+        # so XSOAR sends the incident it read with its changes applied —
+        # the required title and severity included.
         update_resp = client.put(
             f"{SENTINEL_PREFIX}{_WS}/incidents/{inc_id}",
             json={"properties": {
+                "title": props["title"],
+                "severity": props["severity"],
                 "status": "Closed",
                 "classification": "TruePositive",
                 "classificationComment": "Confirmed by XSOAR playbook",
@@ -121,7 +125,7 @@ class TestXsoarSentinelFlow:
             data={"client_id": "sentinel-mock-client-id",
                   "client_secret": "sentinel-mock-client-secret",
                   "grant_type": "client_credentials",
-        "scope": "https://management.azure.com/.default"},
+        "scope": "https://api.loganalytics.io/.default"},
         )
         headers = {"Authorization": f"Bearer {token_resp.json()['access_token']}"}
 
